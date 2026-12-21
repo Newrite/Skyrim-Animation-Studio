@@ -3026,6 +3026,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_dock",
+ "pollster",
  "rfd",
  "sds-anno",
  "sds-hkx",

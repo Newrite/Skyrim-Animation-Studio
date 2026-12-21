@@ -133,7 +133,7 @@ fn load_nif(vfs: &Vfs, path: &str) -> Result<aether_nif::NifFile, String> {
     aether_nif::NifFile::parse(&bytes).map_err(|e| format!("{e:?}"))
 }
 
-fn load_scene(vfs: &Vfs, path: &str) -> Result<MeshScene, String> {
+pub(crate) fn load_scene(vfs: &Vfs, path: &str) -> Result<MeshScene, String> {
     Ok(meshes_from_nif(&load_nif(vfs, path)?))
 }
 
@@ -606,7 +606,9 @@ pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashM
             if total <= 0.0 {
                 p = root.transform_point(*pos);
                 n = *nrm;
-            } else if (total - 1.0).abs() > 1e-3 {
+            } else if total != 1.0 {
+                // Bone matrices already contain world translation. Even half-float
+                // rounding error scales that translation differently per vertex.
                 for a in 0..3 {
                     p[a] /= total;
                 }

@@ -10,7 +10,7 @@ struct Camera {
 struct Material {
     tint: vec4<f32>,
     // x = alpha-test threshold (0 = off), y = 1 when the texture is the
-    // white fallback (no diffuse found).
+    // white fallback, z = alpha blend, w = clay preview.
     params: vec4<f32>,
 };
 @group(1) @binding(0) var diffuse: texture_2d<f32>;
@@ -53,7 +53,7 @@ fn fs_mesh(f: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
     // Soft fill from below-behind so the dark side keeps its shape.
     let fill = max(dot(n, -l), 0.0) * 0.15;
     let shade = 0.55 + camera.light.w + 0.75 * diff + fill;
-    let base = tex.rgb * material.tint.rgb;
+    let base = select(tex.rgb, vec3<f32>(1.0), material.params.w > 0.5) * material.tint.rgb;
     if (material.params.z > 0.5) {
         // Blended decal: premultiplied by the texture alpha.
         let a = tex.a * material.tint.a;

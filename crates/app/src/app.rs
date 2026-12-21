@@ -708,59 +708,15 @@ impl StudioApp {
 
     pub fn rebuild_npc(&mut self) {
         let (Some(loaded), Some(choice)) = (&self.loaded, &self.npc) else { return };
-        let vfs = loaded.vfs.clone();
-        let db = loaded.db.clone();
-        let look = choice.look.clone();
-        let weapon_choice = choice.weapon;
-        let left_choice = choice.left;
-        let look = &look;
-        use crate::character::Piece;
-        use sds_records::npc::{PartKind, SLOT_HAIR, SLOT_HEAD};
-        let used: u32 = look.parts.iter().filter(|p| p.kind == PartKind::Armor).map(|p| p.slots).fold(0, |a, b| a | b);
-        let mut pieces: Vec<Piece> = look
-            .parts
-            .iter()
-            .map(|p| Piece { label: p.source.clone(), path: p.model.clone(), attach: None, hide_shapes: Vec::new(), scabbard: None, visible: true })
-            .collect();
-        let mut notes = look.notes.clone();
-        // Creatures' default looks carry no head of their own (it is in the skin).
-        let creature = look.facegen.is_empty() && look.head_fallback.is_empty();
-        if used & SLOT_HEAD == 0 && !creature {
-            let face = look.facegen.iter().find(|f| vfs.exists(f)).cloned();
-            if face.is_none() {
-                notes.push(sds_i18n::t!("FaceGen не найден — общая голова расы", "FaceGen not found — generic race head").into());
-            }
-            pieces.push(Piece {
-                label: if face.is_some() { "FaceGen".into() } else { sds_i18n::t!("голова расы", "race head").into() },
-                path: face.unwrap_or_else(|| look.head_fallback.clone()),
-                attach: None,
-                hide_shapes: if used & SLOT_HAIR != 0 { vec!["hair".into()] } else { Vec::new() },
-                scabbard: None,
-                visible: true,
-            });
-        }
-        // Drawn weapons: the blade in the hand, the scabbard left on the
-        // sheath node (belt or back), as in combat.
-        let hands = [(weapon_choice, false), (left_choice, true)];
-        for (w, left) in hands.iter().filter_map(|(i, left)| i.and_then(|i| look.weapons.get(i)).map(|w| (w, *left))) {
-            let side = if left { sds_i18n::t!(", левая рука", ", left hand") } else { "" };
-            let hand = if left { "SHIELD" } else { w.hand_node() };
-            pieces.push(Piece { label: format!("{} ({}{side})", w.edid, w.type_name()), path: w.model.clone(), attach: Some(hand.into()), hide_shapes: Vec::new(), scabbard: Some(false), visible: true });
-            if let Some(sheath) = w.sheath_node() {
-                let node = if left { format!("{sheath}Left") } else { sheath.to_string() };
-                pieces.push(Piece { label: sds_i18n::tf!("ножны: {} ({node})", "scabbard: {} ({node})", w.edid), path: w.model.clone(), attach: Some(node), hide_shapes: Vec::new(), scabbard: Some(true), visible: true });
-            }
-        }
-        let id = format!("npc:{}|{:?}|{:?}", db.label(look.key), weapon_choice, left_choice);
+        let look = &choice.look;
         let label = format!("{} «{}»", look.edid, look.name);
-        match crate::character::Character::build(&vfs, &id, &look.skeleton_hkx, Some(&look.skeleton_nif), pieces, look.scale, look.weight / 100.0) {
-            Ok(mut c) => {
-                c.apply_tints(look.skin_tone);
-                c.notes.extend(notes);
+        let (race, scale) = (look.race.clone(), look.scale);
+        match build_npc(&loaded.vfs, &loaded.db, choice) {
+            Ok(c) => {
                 for n in c.notes.clone() {
                     self.log(n);
                 }
-                self.log(sds_i18n::tf!("NPC {label}: раса {}, масштаб {:.2}, {} мешей", "NPC {label}: race {}, scale {:.2}, {} meshes", look.race, look.scale, c.meshes.len()));
+                self.log(sds_i18n::tf!("NPC {label}: раса {}, масштаб {:.2}, {} мешей", "NPC {label}: race {}, scale {:.2}, {} meshes", race, scale, c.meshes.len()));
                 self.character = Some(c);
                 self.character_gen += 1;
                 if let Some(g) = &mut self.gpu {
@@ -1348,8 +1304,56 @@ impl egui_dock::TabViewer for TabHost<'_> {
     }
 }
 
+pub(crate) fn build_npc(vfs: &sds_vfs::Vfs, db: &sds_records::Db, choice: &NpcChoice) -> Result<crate::character::Character, String> {
+    let look = &choice.look;
+    let weapon_choice = choice.weapon;
+    let left_choice = choice.left;
+    use crate::character::Piece;
+    use sds_records::npc::{PartKind, SLOT_HAIR, SLOT_HEAD};
+    let used: u32 = look.parts.iter().filter(|p| p.kind == PartKind::Armor).map(|p| p.slots).fold(0, |a, b| a | b);
+    let mut pieces: Vec<Piece> = look
+        .parts
+        .iter()
+        .map(|p| Piece { label: p.source.clone(), path: p.model.clone(), attach: None, hide_shapes: Vec::new(), scabbard: None, visible: true })
+        .collect();
+    let mut notes = look.notes.clone();
+    // Creatures' default looks carry no head of their own (it is in the skin).
+    let creature = look.facegen.is_empty() && look.head_fallback.is_empty();
+    if used & SLOT_HEAD == 0 && !creature {
+        let face = look.facegen.iter().find(|f| vfs.exists(f)).cloned();
+        if face.is_none() {
+            notes.push(sds_i18n::t!("FaceGen не найден — общая голова расы", "FaceGen not found — generic race head").into());
+        }
+        pieces.push(Piece {
+            label: if face.is_some() { "FaceGen".into() } else { sds_i18n::t!("голова расы", "race head").into() },
+            path: face.unwrap_or_else(|| look.head_fallback.clone()),
+            attach: None,
+            hide_shapes: if used & SLOT_HAIR != 0 { vec!["hair".into()] } else { Vec::new() },
+            scabbard: None,
+            visible: true,
+        });
+    }
+    // Drawn weapons: the blade in the hand, the scabbard left on the
+    // sheath node (belt or back), as in combat.
+    let hands = [(weapon_choice, false), (left_choice, true)];
+    for (w, left) in hands.iter().filter_map(|(i, left)| i.and_then(|i| look.weapons.get(i)).map(|w| (w, *left))) {
+        let side = if left { sds_i18n::t!(", левая рука", ", left hand") } else { "" };
+        let hand = if left { "SHIELD" } else { w.hand_node() };
+        pieces.push(Piece { label: format!("{} ({}{side})", w.edid, w.type_name()), path: w.model.clone(), attach: Some(hand.into()), hide_shapes: Vec::new(), scabbard: Some(false), visible: true });
+        if let Some(sheath) = w.sheath_node() {
+            let node = if left { format!("{sheath}Left") } else { sheath.to_string() };
+            pieces.push(Piece { label: sds_i18n::tf!("ножны: {} ({node})", "scabbard: {} ({node})", w.edid), path: w.model.clone(), attach: Some(node), hide_shapes: Vec::new(), scabbard: Some(true), visible: true });
+        }
+    }
+    let id = format!("npc:{}|{:?}|{:?}", db.label(look.key), weapon_choice, left_choice);
+    let mut c = crate::character::Character::build(vfs, &id, &look.skeleton_hkx, Some(&look.skeleton_nif), pieces, look.scale, look.weight / 100.0)?;
+    c.apply_tints(look.skin_tone);
+    c.notes.extend(notes);
+    Ok(c)
+}
+
 /// `sLanguage` of the profile's Skyrim.ini (strings files are named after it).
-fn game_language(profile: Option<&std::path::Path>) -> String {
+pub(crate) fn game_language(profile: Option<&std::path::Path>) -> String {
     for name in ["Skyrim.ini", "SkyrimCustom.ini"] {
         if let Some(text) = profile.and_then(|p| std::fs::read(p.join(name)).ok()) {
             for l in String::from_utf8_lossy(&text).lines() {

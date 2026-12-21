@@ -55,7 +55,7 @@ impl Mo2Instance {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ModOrganizer.ini has no gamePath"))?;
         Ok(Mo2Instance {
             root: root.to_path_buf(),
-            game_dir,
+            game_dir: root.join(game_dir),
             mods_dir: dir("mod_directory", "mods"),
             profiles_dir: dir("profiles_directory", "profiles"),
             overwrite_dir: dir("overwrite_directory", "overwrite"),
@@ -215,6 +215,14 @@ impl Vfs {
         let mut archive_names: Vec<String> = archive_list(profile_dir.as_deref());
         for p in &plugins {
             let stem = p.rsplit_once('.').map(|(s, _)| s).unwrap_or(p);
+            // An active plugin can supply extra, arbitrarily named BSAs in
+            // its own INI. Use the same loose-file winner as the rest of the VFS.
+            let ini = normalize(&format!("{stem}.ini"));
+            if let Some(Loc::Loose(r)) = files.get(&ini) {
+                if let Ok(bytes) = std::fs::read(roots[*r as usize].path.join(ini)) {
+                    read_archive_lists(&bytes, &mut archive_names);
+                }
+            }
             archive_names.push(format!("{stem}.bsa"));
             archive_names.push(format!("{stem} - Textures.bsa"));
         }
@@ -344,17 +352,20 @@ fn read_plugins(profile: Option<&Path>, roots: &[Root], files: &HashMap<String, 
     out
 }
 
+fn read_archive_lists(ini: &[u8], out: &mut Vec<String>) {
+    for line in String::from_utf8_lossy(ini).lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("sResourceArchiveList") || key.eq_ignore_ascii_case("sResourceArchiveList2") {
+            out.extend(value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+        }
+    }
+}
+
 fn archive_list(profile: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(ini) = profile.and_then(|p| std::fs::read(p.join("Skyrim.ini")).ok()) {
-        for l in String::from_utf8_lossy(&ini).lines() {
-            let l = l.trim();
-            for key in ["sResourceArchiveList=", "sResourceArchiveList2="] {
-                if let Some(v) = l.strip_prefix(key) {
-                    out.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-                }
-            }
-        }
+        read_archive_lists(&ini, &mut out);
     }
     if out.is_empty() {
         out = VANILLA_ARCHIVES.iter().map(|s| s.to_string()).collect();
@@ -365,6 +376,24 @@ fn archive_list(profile: Option<&Path>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_archive_lists_preserve_order_and_ignore_unrelated_keys() {
+        let mut names = Vec::new();
+        read_archive_lists(b"[Archive]\nsResourceArchiveList=Base.bsa, Pack - R1.bsa\nOther=skip.bsa\nsResourceArchiveList2 = Pack - T.bsa, ", &mut names);
+        assert_eq!(names, ["Base.bsa", "Pack - R1.bsa", "Pack - T.bsa"]);
+    }
+
+    #[test]
+    fn relative_game_path_belongs_to_mo2() {
+        let root = std::env::temp_dir().join(format!("sds-mo2-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("ModOrganizer.ini"), "gamePath=@ByteArray(../game)\n").unwrap();
+        let game = Mo2Instance::open(&root).unwrap().game_dir;
+        std::fs::remove_file(root.join("ModOrganizer.ini")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(game, root.join("../game"));
+    }
 
     #[test]
     fn qt_values() {

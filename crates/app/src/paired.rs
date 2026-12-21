@@ -38,11 +38,11 @@ pub struct Skinned {
 
 impl Skinned {
     pub fn draw(&self) -> DrawMesh<'_> {
-        DrawMesh { id: self.id, vertices: &self.verts, indices: &self.indices, texture: &self.texture, alpha_test: self.alpha_test, tint: [1.0; 4], double_sided: self.double_sided, blend: self.blend }
+        DrawMesh { id: self.id, vertices: &self.verts, indices: &self.indices, texture: &self.texture, alpha_test: self.alpha_test, tint: [1.0; 4], clay: false, double_sided: self.double_sided, blend: self.blend }
     }
 }
 
-fn skin_character(c: &Character, model: &[Transform], root: &Transform, id_base: u64, phys: bool, out: &mut Vec<Skinned>) {
+pub(crate) fn skin_character(c: &Character, model: &[Transform], root: &Transform, id_base: u64, phys: bool, out: &mut Vec<Skinned>) {
     for (i, mesh) in c.meshes.iter().enumerate() {
         if !c.pieces.get(mesh.piece).is_some_and(|p| p.visible) {
             continue;

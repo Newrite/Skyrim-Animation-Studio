@@ -14,6 +14,8 @@ It reads a Mod Organizer 2 build (loose files and BSAs), plays HKX animations on
 
 Edited clips are written to a separate output mod folder; the source mods are never touched.
 
+[Multi-actor scene preview and frame export (RU)](docs/SCENE.md)
+
 ![SDS Anim Studio](docs/screenshot.png)
 
 - **Full description:** [English](README_EN.md) · [Русский](README_RU.md)

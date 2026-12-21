@@ -24,6 +24,7 @@ mod root_motion;
 mod scar_panel;
 mod sds_path;
 mod settings;
+mod scene;
 mod smp;
 mod sound;
 mod theme;
@@ -32,6 +33,13 @@ mod viewport3d;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--scene") {
+        if let Err(message) = scene::run(&args[2..]) {
+            eprintln!("Scene preview: {message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--sound-test") {
         sound_test(&args[2..]);
         return Ok(());

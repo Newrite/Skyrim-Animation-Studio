@@ -62,6 +62,8 @@ pub struct DrawMesh<'a> {
     pub texture: &'a str,
     pub alpha_test: f32,
     pub tint: [f32; 4],
+    /// Use a solid tint while preserving alpha-tested silhouettes.
+    pub clay: bool,
     /// Draw back faces too (skin: hides head/body seams).
     pub double_sided: bool,
     /// Alpha-blended over what is already drawn (texture alpha), after the
@@ -606,6 +608,7 @@ impl Gpu {
                 params[4] = m.alpha_test;
                 params[5] = if fallback { 1.0 } else { 0.0 };
                 params[6] = if m.blend { 1.0 } else { 0.0 };
+                params[7] = if m.clay { 1.0 } else { 0.0 };
                 let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sds-material"),
                     size: 32,
