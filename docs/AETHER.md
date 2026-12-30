@@ -28,11 +28,11 @@ assume sibling checkouts. Adjust them if needed.
 
 ```toml
 [patch."https://github.com/Newrite/AetherRust.git"]
-aether-codecs = { path = "../Skyrim VFX Editor Rust/crates/codecs" }
-aether-core = { path = "../Skyrim VFX Editor Rust/crates/core" }
-aether-esp = { path = "../Skyrim VFX Editor Rust/crates/esp" }
-aether-nif = { path = "../Skyrim VFX Editor Rust/crates/nif" }
-aether-world = { path = "../Skyrim VFX Editor Rust/crates/world" }
+aether-codecs = { path = "../AetherRust/crates/codecs" }
+aether-core = { path = "../AetherRust/crates/core" }
+aether-esp = { path = "../AetherRust/crates/esp" }
+aether-nif = { path = "../AetherRust/crates/nif" }
+aether-world = { path = "../AetherRust/crates/world" }
 ```
 
 Start with a clean lockfile. Cargo changes the source entries in
@@ -48,3 +48,5 @@ Set `$env:COLLISION_TOOL_DIR` to the CollisionTool root if it is outside
 the default sibling directory. To switch back, run
 `cargo +1.95.0 build --workspace` without the override and check
 `git diff -- Cargo.lock` before committing.
+
+See [Outfit preview](OUTFIT_PREVIEW.md) for the actor, room and lighting workflow.

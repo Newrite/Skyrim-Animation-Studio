@@ -201,21 +201,46 @@ type Edge = ([f32; 3], [f32; 3]);
 
 #[derive(Deserialize)]
 struct Interior {
+    #[serde(default)]
+    ambient: Option<Ambient>,
+    #[serde(default)]
+    lights: Vec<Light>,
+    #[serde(alias="models")]
     props: Vec<Prop>,
+    #[serde(default)]
     collisions: HashMap<String, Vec<Edge>>,
 }
 
 #[derive(Deserialize)]
 struct Prop {
+    #[serde(default)]
     reference: String,
+    #[serde(alias="path")]
     model: String,
     position: [f32; 3],
     rotation: [f32; 9],
     scale: f32,
 }
 
-struct Room {
-    geometry: Vec<Skinned>,
+#[derive(Deserialize)]
+struct Ambient {
+    cube: [[f32;3];6],
+    axes: [f32;9],
+    key: [f32;3],
+    color: [f32;3],
+}
+
+#[derive(Deserialize)]
+struct Light {
+    position: [f32;3],
+    radius: f32,
+    color: [f32;3],
+}
+
+pub struct Room {
+    pub path: PathBuf,
+    pub geometry: Vec<Skinned>,
+    pub lighting: Option<[f32;116]>,
     lines: Vec<LineVertex>,
 }
 
@@ -225,12 +250,21 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 }
 
 impl Room {
-    fn load(vfs: &Vfs, path: &Path, selected: &[String]) -> Result<Self, String> {
+    pub fn load(vfs: &Vfs, path: &Path, selected: &[String]) -> Result<Self, String> {
         let data: Interior = read_json(path)?;
         let mut geometry = Vec::new();
         let mut lines = Vec::new();
         let mut models = HashMap::new();
-        for prop in data.props {
+        let lighting = data.ambient.map(|a| {
+            let lights=data.lights.into_iter().map(|l|(l.position,l.radius,l.color)).collect();
+            aether_core::preview::stage_lighting(a.cube,a.axes,a.key,a.color,lights)
+        });
+        for mut prop in data.props {
+            if lighting.is_some() {
+                if prop.position.iter().map(|x| x*x).sum::<f32>() > 6000.*6000. {continue;}
+                let p=sds_vfs::normalize(&prop.model);
+                prop.model=if p.starts_with("meshes/"){p}else{format!("meshes/{p}")};
+            }
             let at = Transform::from_av(prop.position, prop.rotation, prop.scale);
             if selected
                 .iter()
@@ -250,6 +284,10 @@ impl Room {
             let model = models
                 .entry(prop.model.clone())
                 .or_insert_with(|| load_scene(vfs, &prop.model));
+            if lighting.is_some() && model.is_err() {
+                eprintln!("STAGE skipped {} {:?}",prop.model,model.as_ref().err());
+                continue
+            }
             let scene = model.as_ref().map_err(|e| format!("{}: {e}", prop.model))?;
             for mesh in &scene.meshes {
                 if mesh.hidden
@@ -274,9 +312,12 @@ impl Room {
                         pos: world.transform_point(v.position),
                         normal: world.rotate(v.normal),
                         uv: v.uv,
+                        color: v.color,
+                        rotation: world.rot,
                     })
                     .collect();
                 geometry.push(Skinned {
+                    surface: std::sync::Arc::new(mesh.into()),
                     id: geometry.len() as u64,
                     verts,
                     indices: mesh.indices.clone(),
@@ -296,7 +337,7 @@ impl Room {
             geometry.len(),
             lines.len() / 2
         );
-        Ok(Self { geometry, lines })
+        Ok(Self { geometry, lines, path:path.to_owned(), lighting })
     }
 }
 
@@ -374,6 +415,9 @@ impl Preview {
         let frame = Frame {
             view_proj: self.spec.cameras[self.camera].matrix(),
             light: [-0.8, 0.4, 0.9],
+            eye: self.spec.cameras[self.camera].eye,
+            studio: Default::default(),
+            room: self.room.lighting.as_ref(),
             meshes: self
                 .room
                 .geometry
@@ -611,6 +655,9 @@ mod tests {
         );
         let point = |pos| (pos, [-1.0; 3], [0, 1, 0, 0], [0.5, 0.49975586, 0.0, 0.0]);
         SkinMesh {
+            surface: Default::default(),
+            colors: Vec::new(),
+            double_sided: false,
             piece: 0,
             base_texture: String::new(),
             tint: Tint::None,
@@ -677,6 +724,22 @@ mod tests {
         );
         for bad in ["0,", "-1", "706", "5-4"] {
             assert!(frame_numbers(bad, 705).is_err())
+        }
+    }
+}
+
+impl crate::app::StudioApp {
+    pub fn load_room(&mut self, path:&Path){
+        let Some(l)=&self.loaded else{return};
+        match Room::load(&l.vfs,path,&[]){
+            Ok(mut room)=>{
+                for m in &mut room.geometry { m.id |= 1<<62; }
+                self.log(format!("Stage {} — {} meshes",path.display(),room.geometry.len()));
+                self.room=Some(room);
+                self.scene.show_grid=false;
+                if let Some(gpu)=&mut self.gpu {gpu.clear_meshes();}
+            }
+            Err(e)=>self.log(format!("Stage load failed — {e}")),
         }
     }
 }

@@ -25,6 +25,7 @@ pub fn sync(app: &mut StudioApp) {
 
 /// A skinned shape ready to draw.
 pub struct Skinned {
+    pub surface: Arc<aether_core::preview::Material>,
     pub id: u64,
     pub verts: Vec<MeshVertex>,
     pub indices: Arc<Vec<u16>>,
@@ -38,7 +39,7 @@ pub struct Skinned {
 
 impl Skinned {
     pub fn draw(&self) -> DrawMesh<'_> {
-        DrawMesh { id: self.id, vertices: &self.verts, indices: &self.indices, texture: &self.texture, alpha_test: self.alpha_test, tint: [1.0; 4], clay: false, double_sided: self.double_sided, blend: self.blend }
+        DrawMesh { id: self.id, surface: &self.surface, vertices: &self.verts, indices: &self.indices, texture: &self.texture, alpha_test: self.alpha_test, tint: self.surface.tint, clay: false, double_sided: self.double_sided, blend: self.blend }
     }
 }
 
@@ -52,7 +53,7 @@ pub(crate) fn skin_character(c: &Character, model: &[Transform], root: &Transfor
         if verts.is_empty() {
             continue;
         }
-        out.push(Skinned { id: id_base + i as u64, verts, indices: mesh.indices.clone(), texture: mesh.texture.clone(), alpha_test: mesh.alpha_test, double_sided: matches!(mesh.tint, crate::character::Tint::Skin(_) | crate::character::Tint::Face) && !mesh.decal, blend: mesh.decal, skin: matches!(mesh.tint, crate::character::Tint::Skin(_) | crate::character::Tint::Face) });
+        out.push(Skinned { surface: mesh.surface.clone(), id: id_base + i as u64, verts, indices: mesh.indices.clone(), texture: mesh.texture.clone(), alpha_test: mesh.alpha_test, double_sided: mesh.double_sided || matches!(mesh.tint, crate::character::Tint::Skin(_) | crate::character::Tint::Face) && !mesh.decal, blend: mesh.decal, skin: matches!(mesh.tint, crate::character::Tint::Skin(_) | crate::character::Tint::Face) });
     }
 }
 
@@ -63,7 +64,7 @@ pub fn skin_all(app: &StudioApp, t: f32, root: &Transform) -> Vec<Skinned> {
 }
 
 /// `phys`: use the simulated HDT-SMP bones (the viewport's current state);
-/// off for exports, which pose other times than the viewport.
+/// exports supply an independent simulation evaluated at the sampled time.
 pub fn skin_all_with(app: &StudioApp, t: f32, root: &Transform, phys: bool) -> Vec<Skinned> {
     let mut out = Vec::new();
     let Some(c) = &app.character else { return out };

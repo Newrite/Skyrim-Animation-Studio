@@ -22,6 +22,9 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub color: [f32; 4],
+    /// Rows of the blended rotation, for poses with model-space normal maps.
+    pub rotation: [f32; 9],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,6 +59,7 @@ pub struct FxBatch {
 }
 
 pub struct DrawMesh<'a> {
+    pub surface: &'a aether_core::preview::Material,
     pub id: u64,
     pub vertices: &'a [MeshVertex],
     pub indices: &'a [u16],
@@ -88,8 +92,11 @@ pub struct Shell<'a> {
 }
 
 pub struct Frame<'a> {
+    pub room: Option<&'a [f32;116]>,
     pub view_proj: [f32; 16],
     pub light: [f32; 3],
+    pub eye: [f32; 3],
+    pub studio: aether_core::preview::Studio,
     pub meshes: Vec<DrawMesh<'a>>,
     /// Depth-tested lines (grid, path).
     pub lines: Vec<LineVertex>,
@@ -131,6 +138,7 @@ struct MeshCache {
 }
 
 struct Texture {
+    mask: aether_core::preview::Mask,
     view: wgpu::TextureView,
     fallback: bool,
 }
@@ -166,7 +174,10 @@ pub struct Gpu {
 impl Gpu {
     pub fn new(rs: RenderState) -> Gpu {
         let device = &rs.device;
-        let shader = device.create_shader_module(wgpu::include_wgsl!("render.wgsl"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Studio viewport"),
+            source: wgpu::ShaderSource::Wgsl(aether_core::preview::shader(include_str!("render.wgsl")).into()),
+        });
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sds-camera-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -176,11 +187,8 @@ impl Gpu {
                 count: None,
             }],
         });
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sds-material-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
+        let texture_slot = |binding| wgpu::BindGroupLayoutEntry {
+                    binding,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -188,7 +196,15 @@ impl Gpu {
                         multisampled: false,
                     },
                     count: None,
-                },
+                };
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sds-material-layout"),
+            entries: &[
+                texture_slot(0),
+                texture_slot(3),
+                texture_slot(4),
+                texture_slot(5),
+                texture_slot(6),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -197,7 +213,7 @@ impl Gpu {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
@@ -205,7 +221,7 @@ impl Gpu {
         });
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sds-camera"),
-            size: 80,
+            size: 608,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -261,7 +277,7 @@ impl Gpu {
                     buffers: &[wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<MeshVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3],
                     }],
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -421,7 +437,7 @@ impl Gpu {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<MeshVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -472,19 +488,36 @@ impl Gpu {
         }
     }
 
+    /// Invalidate cached views as well as indices. A texture can be
+    /// overwritten on disk without changing the VFS key.
+    pub fn reload_assets(&mut self) {
+        self.clear_meshes();
+        self.fx_binds.clear();
+        self.textures.clear();
+    }
+
     /// Forget cached meshes (a new character was loaded).
     pub fn clear_meshes(&mut self) {
         self.meshes.clear();
     }
 
-    fn texture(&mut self, path: &str, load: &mut dyn FnMut(&str) -> Option<(u32, u32, Vec<u8>)>) -> &Texture {
+    fn texture(&mut self, path: &str, load: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>) -> &Texture {
         if !self.textures.contains_key(path) {
-            let (img, fallback) = match (!path.is_empty()).then(|| load(path)).flatten() {
-                Some(img) => (img, false),
-                None => ((1, 1, vec![255, 255, 255, 255]), true),
+            let (levels, mask, fallback) = match (!path.is_empty()).then(|| load(path)).flatten() {
+                Some(p) => {
+                    let top = (p.image.width, p.image.height, p.image.rgba);
+                    // Face and hair tints are applied to the top level, so
+                    // these derived keys also need regenerated lower levels.
+                    let levels = if path.contains('#') {
+                        mip_chain(top.0, top.1, top.2)
+                    } else {
+                        std::iter::once(top).chain(p.lower).collect()
+                    };
+                    (levels,p.mask,false)
+                }
+                None => (vec![(1, 1, vec![255; 4])], Default::default(), true),
             };
-            let (w, h, rgba) = img;
-            let levels = mip_chain(w, h, rgba);
+            let (w,h) = (levels[0].0, levels[0].1);
             let device = &self.rs.device;
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sds-diffuse"),
@@ -505,7 +538,7 @@ impl Gpu {
                 );
             }
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.textures.insert(path.to_string(), Texture { view, fallback });
+            self.textures.insert(path.to_string(), Texture { view, fallback, mask });
         }
         &self.textures[path]
     }
@@ -566,16 +599,31 @@ impl Gpu {
         &mut self,
         size: (u32, u32),
         frame: &Frame,
-        load_texture: &mut dyn FnMut(&str) -> Option<(u32, u32, Vec<u8>)>,
+        load_texture: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>,
     ) -> egui::TextureId {
         let size = (size.0.max(1), size.1.max(1));
         self.ensure_target(size);
 
         // Camera.
-        let mut cam = [0f32; 20];
+        let mut cam = [0f32; 152];
+        if let Some(room)=frame.room{
+            cam[26]=1.;
+            cam[36..].copy_from_slice(room);
+        }else{
+            use aether_core::preview::{NEUTRAL_CUBE,NEUTRAL_KEY,ambient_matrix};
+            for (dst,row) in cam[36..48].chunks_exact_mut(4).zip(ambient_matrix(&NEUTRAL_CUBE)){
+                dst.copy_from_slice(&row);
+            }
+            cam[52..55].copy_from_slice(&NEUTRAL_KEY);
+        }
         cam[..16].copy_from_slice(&frame.view_proj);
         cam[16..19].copy_from_slice(&frame.light);
         cam[19] = frame.ambient;
+        cam[20..23].copy_from_slice(&frame.eye);
+        cam[23] = frame.studio.channel as f32;
+        cam[24] = frame.studio.key;
+        cam[25] = frame.studio.fill;
+        cam[28..36].copy_from_slice(&frame.studio.lamp());
         self.rs.queue.write_buffer(&self.camera_buf, 0, bytes(&cam));
 
         // Meshes: (re)upload vertices, cache indices and materials.
@@ -584,7 +632,16 @@ impl Gpu {
             let device = self.rs.device.clone();
             let needs_new = self.meshes.get(&m.id).is_none_or(|c| c.vcap < m.vertices.len());
             if needs_new {
+                let l = &m.surface.lighting;
+                let normal = &l.normal_texture;
+                let normal_ok = !self.texture(normal, load_texture).fallback;
+                let probe = self.texture(&l.env_mask_texture, load_texture).mask;
+                self.texture(&l.glow_texture, load_texture);
+                let spec_ok = !self.texture(&l.specular_texture, load_texture).fallback;
                 let view = &self.textures[m.texture].view;
+                if std::env::var_os("SDS_SHAPES").is_some() {
+                    eprintln!("MATERIAL {} pbr={} mask={probe:?} normal={} slot5={}", m.texture, l.pbr, normal_ok, l.env_mask_texture);
+                }
                 let mut indices = m.indices.to_vec();
                 if indices.len() % 2 == 1 {
                     indices.push(0);
@@ -603,15 +660,25 @@ impl Gpu {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let mut params = [0f32; 8];
+                let mut params = [0f32; 28];
                 params[..4].copy_from_slice(&m.tint);
+                params[24..27].copy_from_slice(&l.tint_color);
+                params[27] = l.hair_tint as u8 as f32;
                 params[4] = m.alpha_test;
                 params[5] = if fallback { 1.0 } else { 0.0 };
-                params[6] = if m.blend { 1.0 } else { 0.0 };
+                params[6] = if m.surface.additive { 2.0 } else if m.blend { 1.0 } else { 0.0 };
                 params[7] = if m.clay { 1.0 } else { 0.0 };
+                params[8..11].copy_from_slice(&l.specular_color);
+                params[11] = l.specular_strength;
+                params[12] = l.glossiness;
+                params[13] = l.env_scale * m.tint[3];
+                params[14] = probe as u8 as f32;
+                params[15] = (l.pbr as u8 + 2 * normal_ok as u8 + 4 * l.msn as u8 + 8 * spec_ok as u8) as f32;
+                params[16..20].copy_from_slice(&m.surface.uv);
+                params[20..23].copy_from_slice(&l.emissive.map(|v| v * l.emissive_mult));
                 let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sds-material"),
-                    size: 32,
+                    size: std::mem::size_of_val(&params) as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -623,6 +690,10 @@ impl Gpu {
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                         wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.textures[normal].view) },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.textures[&l.env_mask_texture].view) },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.textures[&l.glow_texture].view) },
+                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.textures[&l.specular_texture].view) },
                     ],
                 });
                 self.meshes.insert(m.id, MeshCache { vbuf, vcap, ibuf, icount: m.indices.len() as u32, bind });
@@ -816,7 +887,7 @@ impl Gpu {
         &mut self,
         size: (u32, u32),
         frame: &Frame,
-        load_texture: &mut dyn FnMut(&str) -> Option<(u32, u32, Vec<u8>)>,
+        load_texture: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>,
     ) -> Vec<u8> {
         let size = (size.0.max(1), size.1.max(1));
         std::mem::swap(&mut self.target, &mut self.capture_target);

@@ -85,15 +85,75 @@ fn ring(out: &mut Vec<LineVertex>, at: [f32; 2], r: f32, z: f32, c: [f32; 4]) {
     }
 }
 
+fn camera_eye(cam: &crate::app::Camera) -> [f32;3] {
+    [
+        cam.target[0] + cam.dist * cam.pitch.cos() * cam.yaw.sin(),
+        cam.target[1] + cam.dist * cam.pitch.cos() * cam.yaw.cos(),
+        cam.target[2] + cam.dist * cam.pitch.sin(),
+    ]
+}
+
 pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
     crate::paired::sync(app);
     ui.horizontal(|ui| {
+        ui.toggle_value(&mut app.scene.maximize, "⛶").on_hover_text(sds_i18n::t!("Развернуть или вернуть окно", "Maximize or restore viewport"));
         ui.selectable_value(&mut app.scene.view3d, true, "3D");
         ui.selectable_value(&mut app.scene.view3d, false, sds_i18n::t!("Сверху 2D", "Top 2D"));
         ui.separator();
+        ui.menu_button(sds_i18n::t!("Свет и материал", "Light and material"), |ui| {
+            ui.checkbox(&mut app.scene.strain, sds_i18n::t!("Деформация рёбер", "Edge strain"));
+            ui.small(sds_i18n::t!("Синий — сжатие, красный — растяжение. Предел 25 %.", "Blue compresses, red stretches. Saturates at 25%."));
+            ui.separator();
+            if ui.button(sds_i18n::t!("Загрузить интерьер Aether…", "Load Aether stage…")).clicked(){
+                if let Some(file)=rfd::FileDialog::new().add_filter("Aether", &["json"]).pick_file(){app.load_room(&file);}
+            }
+            if app.room.is_some() && ui.button(sds_i18n::t!("Убрать интерьер", "Remove stage")).clicked(){app.room=None;}
+            if app.room.as_ref().is_some_and(|r| r.lighting.is_some()) {
+                ui.checkbox(&mut app.scene.use_stage_lighting, sds_i18n::t!("Свет интерьера", "Stage lighting"));
+            }
+            ui.add(egui::Slider::new(&mut app.camera.fov, 15.0..=100.0)
+                .text(sds_i18n::t!("Вертикальный угол обзора", "Vertical FOV")).suffix("°"));
+            let rig = &mut app.scene.studio;
+            let labels = ["CS", "Базовый цвет", "Нормали", "Шероховатость", "Металличность", "AO", "Тип материала", "Обычное освещение"];
+            for (i, label) in aether_core::preview::CHANNELS.iter().enumerate() {
+                ui.radio_value(&mut rig.channel, i as u32, if sds_i18n::en() { *label } else { labels[i] });
+            }
+            ui.small(sds_i18n::t!("Серый — обычный, янтарный — CM, бирюзовый — PBR, красный — нет RMAOS",
+                                "Gray = legacy, amber = CM, cyan = PBR, red = missing RMAOS"));
+            ui.separator();
+            ui.checkbox(&mut rig.follow, sds_i18n::t!("Свет за камерой", "Key follows camera"));
+            ui.add(egui::Slider::new(&mut rig.azimuth, -180.0..=180.0).text(sds_i18n::t!("Азимут", "Azimuth")).suffix("°"));
+            ui.add(egui::Slider::new(&mut rig.elevation, -90.0..=90.0).text(sds_i18n::t!("Высота", "Elevation")).suffix("°"));
+            ui.add(egui::Slider::new(&mut rig.key, 0.0..=4.0).text(sds_i18n::t!("Ключевой", "Key")));
+            ui.add(egui::Slider::new(&mut rig.fill, 0.0..=4.0).text(sds_i18n::t!("Заполняющий", "Ambient")));
+            ui.collapsing(sds_i18n::t!("Точечный свет","Point light"), |ui| {
+                ui.add(egui::Slider::new(&mut rig.power, 0.0..=8.0).text(sds_i18n::t!("Мощность","Power")));
+                ui.add(egui::Slider::new(&mut rig.radius, 1.0..=5000.0).logarithmic(true).text(sds_i18n::t!("Радиус","Radius")));
+                ui.color_edit_button_rgb(&mut rig.color);
+                ui.horizontal(|ui| {
+                    for (v, axis) in rig.point.iter_mut().zip(["X ", "Y ", "Z "]) {
+                        ui.add(egui::DragValue::new(v).speed(1.).prefix(axis));
+                    }
+                });
+                if ui.button(sds_i18n::t!("Поставить у камеры","Place at camera")).clicked() {
+                    let cam = &app.camera;
+                    rig.point = camera_eye(cam);
+                    rig.power = rig.power.max(1.);
+                    rig.radius = cam.dist*2.;
+                }
+            });
+            if ui.button(sds_i18n::t!("Сбросить свет и материал", "Reset studio")).clicked() { *rig = Default::default(); }
+        });
         ui.checkbox(&mut app.scene.show_body, sds_i18n::t!("Тело", "Body"));
         ui.checkbox(&mut app.scene.show_skeleton, sds_i18n::t!("Скелет", "Skeleton"));
         ui.checkbox(&mut app.scene.root_motion, "Root motion");
+        if app.character.as_ref().is_some_and(|c| !c.smp_files.is_empty()) {
+            ui.checkbox(&mut app.scene.smp, "SMP");
+            if app.scene.smp {
+                ui.label(format!("{} / {}", app.smp.dynamic_count(), app.smp.contacts))
+                    .on_hover_text(sds_i18n::t!("Динамические кости / контакты", "Dynamic bones / contacts"));
+            }
+        }
         if ui.add_enabled(app.doc.is_some(), egui::Button::new(sds_i18n::t!("Редактор…", "Editor…"))).on_hover_text(sds_i18n::t!("Редактор рут-моушена: кривые X/Y", "Root Motion Editor: X/Y curves")).clicked() {
             app.rm.open = true;
         }
@@ -102,6 +162,7 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             app.camera.yaw = 25f32.to_radians();
             app.camera.pitch = 12f32.to_radians();
             app.camera.dist = 320.0;
+            app.camera.fov = 45.;
         }
         ui.menu_button("🖱", |ui| {
             ui.label(sds_i18n::t!("Вращение камеры (ЛКМ)", "Camera orbit (LMB)"));
@@ -158,15 +219,11 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         app.camera.target = [root.t[0], root.t[1], root.t[2] + 80.0 * root.s];
     }
     let cam = &app.camera;
-    let eye = [
-        cam.target[0] + cam.dist * cam.pitch.cos() * cam.yaw.sin(),
-        cam.target[1] + cam.dist * cam.pitch.cos() * cam.yaw.cos(),
-        cam.target[2] + cam.dist * cam.pitch.sin(),
-    ];
+    let eye = camera_eye(cam);
     let ppp = ui.ctx().pixels_per_point();
     let size_px = ((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
     let aspect = rect.width().max(1.0) / rect.height().max(1.0);
-    let view_proj = mat_mul(&perspective(45f32.to_radians(), aspect, 2.0, 50000.0), &look_at(eye, cam.target, [0.0, 0.0, 1.0]));
+    let view_proj = mat_mul(&perspective(cam.fov.to_radians(), aspect, 2.0, 50000.0), &look_at(eye, cam.target, [0.0, 0.0, 1.0]));
 
     // Pose.
     let model: Option<Vec<Transform>> = match (&app.character, &app.anim) {
@@ -180,7 +237,19 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         _ => None,
     };
 
-    let skinned = if app.scene.show_body { crate::paired::skin_all(app, t, &root) } else { Vec::new() };
+    let mut skinned = if app.scene.show_body { crate::paired::skin_all(app, t, &root) } else { Vec::new() };
+    if app.scene.strain {
+        if let Some(c) = &app.character {
+            for shape in &mut skinned {
+                // Both actors share topology. Keep the unmodified colors
+                // for normal rendering and change this frame's copy only.
+                let i = (shape.id % 5_000) as usize;
+                if let Some(mesh) = c.meshes.get(i) {
+                    crate::strain::paint(mesh, &mut shape.verts, root.s);
+                }
+            }
+        }
+    }
     if std::env::var_os("SDS_POSE_DEBUG").is_some() {
         if let (Some(c), Some(m)) = (&app.character, &model) {
             for (i, x) in m.iter().enumerate() {
@@ -324,11 +393,11 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
 
     crate::precision_view::draw(app, t, &root_at, &mut overlay);
 
-    let meshes: Vec<DrawMesh> = skinned.iter().map(|s| s.draw()).collect();
+    let room=app.room.as_ref().filter(|_|!app.scene.strain);
+    let meshes: Vec<DrawMesh> = room.into_iter().flat_map(|r|r.geometry.iter()).chain(&skinned).map(|s| s.draw()).collect();
     // Key light over the camera's shoulder, so the side we look at is lit.
     let to_eye = [eye[0] - cam.target[0], eye[1] - cam.target[1], eye[2] - cam.target[2]];
-    let l = (to_eye[0].hypot(to_eye[1])).max(1e-3);
-    let light = [to_eye[0] / l * 0.8 + to_eye[1] / l * 0.35, to_eye[1] / l * 0.8 - to_eye[0] / l * 0.35, 0.9];
+    let light = app.scene.studio.direction(to_eye);
     // Effects: PIE art and Precision trails (simulations live in app.fx).
     let mut fx_batches = Vec::new();
     let fx_notes: Vec<String>;
@@ -470,7 +539,9 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             });
         }
     }
-    let frame = Frame { view_proj, light, meshes, lines, overlay, fx: fx_batches, shells, clear: [0.085, 0.09, 0.105], clear_alpha: 1.0, ambient: 0.0 };
+    let mut studio = app.scene.studio;
+    if app.scene.strain { studio.channel = 8; }
+    let frame = Frame { room:room.filter(|_|app.scene.use_stage_lighting).and_then(|r|r.lighting.as_ref()), eye, studio, view_proj, light, meshes, lines, overlay, fx: fx_batches, shells, clear: [0.085, 0.09, 0.105], clear_alpha: 1.0, ambient: 0.0 };
     let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
     // Effect textures are often written without the textures\ prefix (handled there).
     let mut load = |path: &str| crate::character::load_texture(vfs.as_ref()?, path);
@@ -517,9 +588,22 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         painter.text(rect.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, info, FontId::proportional(12.0), Color32::from_gray(220));
     }
     let mismatch = match (&app.character, &app.anim) {
-        (Some(c), Some(a)) => a.paired().is_empty() && (0..a.tracks).any(|t| a.bone_of_track(t) >= c.skeleton.bones.len()),
+        (Some(c), Some(a)) => a.paired().is_empty() && a.extended_map(&c.skeleton).is_none() && (0..a.tracks).any(|t| a.bone_of_track(t) >= c.skeleton.bones.len()),
         _ => false,
     };
+    if let (Some(a),Some(c))=(&app.anim,&app.character) {
+        if a.paired().is_empty() {
+            if let Some(map)=a.extended_map(&c.skeleton){
+                let how = if a.track_names.iter().all(String::is_empty) {
+                    sds_i18n::t!("по смещениям скелета", "by skeleton offsets")
+                } else {
+                    sds_i18n::t!("по именам", "by bone name")
+                };
+                let label = format!("HKX · {} / {} · {how}", map.len(), a.tracks);
+                painter.text(rect.left_top()+vec2(8.,26.),Align2::LEFT_TOP,label,FontId::proportional(12.),Color32::LIGHT_BLUE);
+            }
+        }
+    }
     if mismatch {
         painter.text(rect.left_top() + vec2(8.0, 26.0), Align2::LEFT_TOP, sds_i18n::t!("Клип рассчитан на другой скелет (треков больше, чем костей)", "The clip is made for another skeleton (more tracks than bones)"), FontId::proportional(12.0), Color32::from_rgb(240, 160, 80));
     }

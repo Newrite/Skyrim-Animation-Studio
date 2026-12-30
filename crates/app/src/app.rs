@@ -79,6 +79,9 @@ pub struct Loading {
 
 /// Scene layer switches (the DSAS "Scene" panel).
 pub struct SceneOptions {
+    pub studio: aether_core::preview::Studio,
+    pub maximize: bool,
+    pub strain: bool,
     pub root_motion: bool,
     pub show_path: bool,
     pub show_grid: bool,
@@ -112,11 +115,13 @@ pub struct SceneOptions {
     pub show_proj_hitboxes: bool,
     /// Simulate HDT-SMP physics (capes, hair, skirts).
     pub smp: bool,
+    pub use_stage_lighting: bool,
 }
 
 /// Orbit camera around `target` (Z up). Yaw is measured from +Y, the way
 /// the NPC faces at the clip start.
 pub struct Camera {
+    pub fov: f32,
     pub yaw: f32,
     pub pitch: f32,
     pub dist: f32,
@@ -172,6 +177,9 @@ pub struct StudioApp {
     /// Decoded pose data of the open clip.
     pub anim: Option<sds_hkx::anim::Animation>,
     pub character: Option<crate::character::Character>,
+    pub outfit: Option<crate::outfit::Outfit>,
+    pub room: Option<crate::scene::Room>,
+    pub outfit_draft: crate::outfit::Outfit,
     /// Bumped on every character load: GPU mesh ids include it.
     pub character_gen: u64,
     /// The second actor of a paired clip: (character_gen it was copied at, copy).
@@ -265,6 +273,9 @@ impl StudioApp {
                 show_grid: true,
                 sdscombat: true,
                 hidden: Default::default(),
+                maximize: std::env::args().any(|a| a == "--maximize-viewport"),
+                strain: std::env::args().any(|a| a == "--strain"),
+                studio: aether_core::preview::Studio::from_args(&std::env::args().collect::<Vec<_>>()),
                 view3d: true,
                 show_body: true,
                 show_skeleton: false,
@@ -280,13 +291,17 @@ impl StudioApp {
                 show_trails: true,
                 show_fx: true,
                 show_proj_hitboxes: true,
-                smp: true,
+                smp: !std::env::args().any(|a| a == "--no-smp"),
+                use_stage_lighting: !std::env::args().any(|a| a == "--studio-lights"),
             },
-            camera: Camera { yaw: 25f32.to_radians(), pitch: 12f32.to_radians(), dist: 320.0, target: [0.0, 0.0, 80.0] },
+            camera: Camera { fov: 45., yaw: 25f32.to_radians(), pitch: 12f32.to_radians(), dist: 320.0, target: [0.0, 0.0, 80.0] },
             gpu: None,
             anim: None,
             character: None,
             character_gen: 0,
+            outfit: None,
+            room: None,
+            outfit_draft: Default::default(),
             npc: None,
             oar_external: Vec::new(),
             oar_edit: None,
@@ -386,6 +401,7 @@ impl StudioApp {
                 );
                 let mut warnings = v.warnings.clone();
                 warnings.extend(loaded.db.warnings.iter().cloned());
+                self.room = None;
                 self.loaded = Some(loaded);
                 if let Some(p) = self.pending_project.take() {
                     crate::project::apply(self, &p);
@@ -616,6 +632,7 @@ impl StudioApp {
     /// NPC stays while its skeleton is from that folder; a clip of another
     /// creature (human → draugr) swaps in that creature's default look.
     pub fn ensure_character(&mut self, folder: &str) {
+        if folder != "character" { self.outfit = None; }
         if let Some(n) = &self.npc {
             let skel = n.look.skeleton_nif.to_ascii_lowercase();
             if crate::character::actor_folder(&skel).is_some_and(|f| f.eq_ignore_ascii_case(folder)) {
@@ -667,11 +684,13 @@ impl StudioApp {
         // Weapon in hand: the first melee one, else the first.
         let weapon = look.weapons.iter().position(|w| (1..=6).contains(&w.anim_type)).or(if look.weapons.is_empty() { None } else { Some(0) });
         let left = weapon.and_then(|r| default_left(&look, r));
+        self.outfit = None;
         self.npc = Some(NpcChoice { look, weapon, left });
         self.rebuild_npc();
     }
 
     pub fn clear_npc(&mut self) {
+        self.outfit = None;
         self.npc = None;
         self.character = None;
         let folder = match self.doc.as_ref().map(|d| &d.source) {
@@ -707,6 +726,7 @@ impl StudioApp {
     }
 
     pub fn rebuild_npc(&mut self) {
+        if let Some(outfit) = self.outfit.clone() { return self.apply_outfit(outfit); }
         let (Some(loaded), Some(choice)) = (&self.loaded, &self.npc) else { return };
         let look = &choice.look;
         let label = format!("{} «{}»", look.edid, look.name);
@@ -955,13 +975,8 @@ impl StudioApp {
         if !shot.opened {
             shot.opened = true;
             let (open, time, select, npc) = (shot.open.clone(), shot.time, shot.select, shot.npc.clone());
-            if let (Some(edid), Some(l)) = (npc, &self.loaded) {
-                let db = l.db.clone();
-                let key = db.by_sig.get(b"NPC_").and_then(|v| v.iter().copied().find(|k| db.get(*k).is_some_and(|r| r.edid().eq_ignore_ascii_case(&edid))));
-                match key {
-                    Some(k) => self.set_npc(k),
-                    None => self.log(sds_i18n::tf!("NPC {edid} не найден", "NPC {edid} not found")),
-                }
+            if let Some(edid) = npc {
+                self.set_npc_by_edid(&edid, !std::env::args().any(|a| a == "--unarmed"));
             }
             if let Some(p) = open {
                 if std::path::Path::new(&p).is_file() {
@@ -969,6 +984,12 @@ impl StudioApp {
                 } else {
                     self.open_vfs_file(&p);
                 }
+            }
+            if let Some(path)=std::env::args().skip_while(|a|a!="--stage").nth(1){
+                self.load_room(std::path::Path::new(&path));
+            }
+            if let Some(outfit) = crate::outfit::Outfit::from_args() {
+                self.apply_outfit(outfit);
             }
             if let Some(time) = time {
                 self.play.time = time;
@@ -989,6 +1010,9 @@ impl StudioApp {
             shot.frames -= 1;
             if shot.frames == 0 {
                 let save_to = shot.save_project.take();
+                if std::env::var_os("SDS_SHAPES").is_some(){
+                    if let Some(report)=crate::player::neck_report(self){eprintln!("SEAM {report}");}
+                }
                 if let Some(p) = save_to {
                     let proj = crate::project::capture(self);
                     let r = crate::project::write(&proj, &p);
@@ -1247,11 +1271,15 @@ impl eframe::App for StudioApp {
 
         let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![]));
         let style = Style::from_egui(ui.style().as_ref());
-        DockArea::new(&mut dock)
-            .id(egui::Id::new("sds-dock"))
-            .show_leaf_close_all_buttons(false)
-            .style(style)
-            .show_inside(ui, &mut TabHost { app: self });
+        if self.scene.maximize {
+            crate::panels::viewport(self, ui);
+        } else {
+            DockArea::new(&mut dock)
+                .id(egui::Id::new("sds-dock"))
+                .show_leaf_close_all_buttons(false)
+                .style(style)
+                .show_inside(ui, &mut TabHost { app: self });
+        }
         self.dock = dock;
         crate::timeline::custom_window(self, &ctx);
         crate::timeline::favorites_window(self, &ctx);
@@ -1305,12 +1333,22 @@ impl egui_dock::TabViewer for TabHost<'_> {
 }
 
 pub(crate) fn build_npc(vfs: &sds_vfs::Vfs, db: &sds_records::Db, choice: &NpcChoice) -> Result<crate::character::Character, String> {
+    let (pieces,notes) = npc_pieces(vfs,choice,0);
+    let look = &choice.look;
+    let id = format!("npc:{}|{:?}|{:?}", db.label(look.key), choice.weapon, choice.left);
+    let mut c = crate::character::Character::build(vfs, &id, &look.skeleton_hkx, Some(&look.skeleton_nif), pieces, look.scale, look.weight / 100.0)?;
+    c.apply_tints(look.skin_tone);
+    c.notes.extend(notes);
+    Ok(c)
+}
+
+pub(crate) fn npc_pieces(vfs: &sds_vfs::Vfs, choice: &NpcChoice, preview_slots: u32) -> (Vec<crate::character::Piece>, Vec<String>) {
     let look = &choice.look;
     let weapon_choice = choice.weapon;
     let left_choice = choice.left;
     use crate::character::Piece;
     use sds_records::npc::{PartKind, SLOT_HAIR, SLOT_HEAD};
-    let used: u32 = look.parts.iter().filter(|p| p.kind == PartKind::Armor).map(|p| p.slots).fold(0, |a, b| a | b);
+    let used: u32 = preview_slots | look.parts.iter().filter(|p| p.kind == PartKind::Armor).map(|p| p.slots).fold(0, |a, b| a | b);
     let mut pieces: Vec<Piece> = look
         .parts
         .iter()
@@ -1345,11 +1383,7 @@ pub(crate) fn build_npc(vfs: &sds_vfs::Vfs, db: &sds_records::Db, choice: &NpcCh
             pieces.push(Piece { label: sds_i18n::tf!("ножны: {} ({node})", "scabbard: {} ({node})", w.edid), path: w.model.clone(), attach: Some(node), hide_shapes: Vec::new(), scabbard: Some(true), visible: true });
         }
     }
-    let id = format!("npc:{}|{:?}|{:?}", db.label(look.key), weapon_choice, left_choice);
-    let mut c = crate::character::Character::build(vfs, &id, &look.skeleton_hkx, Some(&look.skeleton_nif), pieces, look.scale, look.weight / 100.0)?;
-    c.apply_tints(look.skin_tone);
-    c.notes.extend(notes);
-    Ok(c)
+    (pieces,notes)
 }
 
 /// `sLanguage` of the profile's Skyrim.ini (strings files are named after it).

@@ -38,11 +38,14 @@ pub enum Tint {
 
 #[derive(Clone)]
 pub struct SkinMesh {
+    pub surface: Arc<aether_core::preview::Material>,
+    pub colors: Vec<[f32;4]>,
+    pub double_sided: bool,
     pub piece: usize,
     /// Diffuse path as the NIF names it; `texture` is the tinted key.
     pub base_texture: String,
     pub tint: Tint,
-    /// Alpha-blended skin decal (scars, marks): drawn blended over the face.
+    /// Draw this shape in the transparent pass after opaque geometry.
     pub decal: bool,
     pub shape: String,
     pub texture: String,
@@ -94,6 +97,7 @@ pub struct Character {
     /// Skinned shapes that are not drawn (no material or hidden): HDT-SMP
     /// collision meshes.
     pub coll_meshes: Vec<SkinMesh>,
+    pub body_tris: HashMap<usize, String>,
     /// Nodes of the pieces' NIFs (HDT anchors, bones no shape is skinned
     /// to), under their nearest resolvable ancestor; lowercase name.
     pub piece_nodes: HashMap<String, BoneRef>,
@@ -128,7 +132,7 @@ pub fn find_skeleton(vfs: &Vfs, folder: &str) -> Option<String> {
     all.into_iter().next()
 }
 
-fn load_nif(vfs: &Vfs, path: &str) -> Result<aether_nif::NifFile, String> {
+pub(crate) fn load_nif(vfs: &Vfs, path: &str) -> Result<aether_nif::NifFile, String> {
     let bytes = vfs.read(path).map_err(|e| e.to_string())?;
     aether_nif::NifFile::parse(&bytes).map_err(|e| format!("{e:?}"))
 }
@@ -225,7 +229,8 @@ impl Character {
     /// body is blended the same way.
     pub fn build(vfs: &Vfs, id: &str, hkx: &str, nif: Option<&str>, pieces: Vec<Piece>, scale: f32, weight: f32) -> Result<Character, String> {
         let bytes = vfs.read(hkx).map_err(|e| format!("{hkx}: {e}"))?;
-        let skeleton = sds_hkx::anim::read_skeletons(&bytes).map_err(|e| e.to_string())?.remove(0);
+        let skeleton = sds_hkx::anim::read_skeletons(&bytes).map_err(|e| e.to_string())?
+            .into_iter().next().ok_or_else(|| format!("{hkx}: missing skeleton"))?;
         let mut notes = vec![sds_i18n::tf!("Скелет: {hkx} ({} костей)", "Skeleton: {hkx} ({} bones)", skeleton.bones.len())];
         let mut c = Character {
             id: id.to_string(),
@@ -240,6 +245,7 @@ impl Character {
             smp_files: Vec::new(),
             piece_nodes: HashMap::new(),
             coll_meshes: Vec::new(),
+            body_tris: HashMap::new(),
             phys: HashMap::new(),
         };
         if let Some(nif) = nif.filter(|n| vfs.exists(n)) {
@@ -257,6 +263,9 @@ impl Character {
             let index = c.pieces.len();
             let file = load_nif(vfs, &piece.path);
             if let Ok(f) = &file {
+                if let Some(path) = crate::body_morph::reference(f) {
+                    c.body_tris.insert(index, path);
+                }
                 if let Some(xml) = hdt_physics_xml(f) {
                     if !c.smp_files.iter().any(|x| x.eq_ignore_ascii_case(&xml)) {
                         c.smp_files.push(xml);
@@ -301,7 +310,12 @@ impl Character {
             m.texture = match m.tint {
                 Tint::None => m.base_texture.clone(),
                 Tint::Skin(c) => format!("{}#skin={}", m.base_texture, col(skin_tone.unwrap_or(c))),
-                Tint::Hair(c) => format!("{}#mul={}", m.base_texture, col(c)),
+                Tint::Hair(c) => {
+                    let light = &mut Arc::make_mut(&mut m.surface).lighting;
+                    light.hair_tint = true;
+                    light.tint_color = c;
+                    m.base_texture.clone()
+                },
                 Tint::Face => {
                     let p = self.pieces.get(m.piece).map(|p| p.path.to_ascii_lowercase().replace('\\', "/")).unwrap_or_default();
                     match p.find("facegendata/facegeom/") {
@@ -415,15 +429,16 @@ impl Character {
             let target = if collision_only { &mut self.coll_meshes } else { &mut self.meshes };
             target.push(SkinMesh {
                 piece: index,
+                surface: Arc::new(m.into()),
+                double_sided: m.double_sided,
+                colors: m.vertices.iter().map(|v| v.color).collect(),
                 shape: m.name.clone(),
                 texture: m.texture.clone(),
                 base_texture: m.texture.clone(),
                 tint: tint_of(m),
-                decal: m.blend == aether_core::mesh::BlendMode::Alpha && m.lighting.skin_tint,
-                // Blended hair cards (brows, hair lines) have no depth sort here:
-                // cut them at half alpha instead of drawing an opaque quad. Eyes
-                // blend too, but their alpha is a specular mask: keep them opaque.
-                alpha_test: m.alpha_test.unwrap_or(if m.blend == aether_core::mesh::BlendMode::Alpha && m.lighting.hair_tint { 0.5 } else { 0.0 }),
+                decal: use_blending(m),
+                // Blend brows and lashes with no authored alpha test.
+                alpha_test: m.alpha_test.unwrap_or(0.0),
                 indices: m.indices.clone(),
                 uvs: m.vertices.iter().map(|v| v.uv).collect(),
                 raw: sk.raw.clone(),
@@ -442,7 +457,7 @@ impl Character {
             let verts = m
                 .vertices
                 .iter()
-                .map(|v| MeshVertex { pos: w.transform_point(v.position), normal: norm(w.rotate(v.normal)), uv: v.uv })
+                .map(|v| MeshVertex { pos: w.transform_point(v.position), normal: norm(w.rotate(v.normal)), uv: v.uv, color: v.color, rotation: w.rot })
                 .collect();
             let at = attach.or_else(|| m.node.and_then(|n| self.resolve_in(scene, &worlds, n))).unwrap_or(BoneRef { havok: None, rel: Transform::IDENTITY });
             // Without an attach node the shape's own world already includes
@@ -456,15 +471,16 @@ impl Character {
             };
             self.meshes.push(SkinMesh {
                 piece: index,
+                surface: Arc::new(m.into()),
+                double_sided: m.double_sided,
+                colors: m.vertices.iter().map(|v| v.color).collect(),
                 shape: m.name.clone(),
                 texture: m.texture.clone(),
                 base_texture: m.texture.clone(),
                 tint: tint_of(m),
-                decal: m.blend == aether_core::mesh::BlendMode::Alpha && m.lighting.skin_tint,
-                // Blended hair cards (brows, hair lines) have no depth sort here:
-                // cut them at half alpha instead of drawing an opaque quad. Eyes
-                // blend too, but their alpha is a specular mask: keep them opaque.
-                alpha_test: m.alpha_test.unwrap_or(if m.blend == aether_core::mesh::BlendMode::Alpha && m.lighting.hair_tint { 0.5 } else { 0.0 }),
+                decal: use_blending(m),
+                // Blend brows and lashes with no authored alpha test.
+                alpha_test: m.alpha_test.unwrap_or(0.0),
                 indices: m.indices.clone(),
                 uvs: Vec::new(),
                 raw: Vec::new(),
@@ -537,7 +553,8 @@ impl Character {
 }
 
 fn verts_map(v: Vec<MeshVertex>, t: &Transform) -> Vec<MeshVertex> {
-    v.into_iter().map(|x| MeshVertex { pos: t.transform_point(x.pos), normal: norm(t.rotate(x.normal)), uv: x.uv }).collect()
+    v.into_iter().map(|x| MeshVertex { pos: t.transform_point(x.pos), normal: norm(t.rotate(x.normal)), uv: x.uv, color: x.color,
+        rotation: t.compose(&Transform { rot: x.rotation, ..Transform::IDENTITY }).rot }).collect()
 }
 
 fn norm(v: [f32; 3]) -> [f32; 3] {
@@ -568,7 +585,7 @@ fn hdt_physics_xml(nif: &aether_nif::NifFile) -> Option<String> {
 pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashMap<String, Transform>) -> Vec<MeshVertex> {
     if let Some((at, verts)) = &mesh.rigid {
         let w = Character::world(model, root, at);
-        return verts.iter().map(|v| MeshVertex { pos: w.transform_point(v.pos), normal: norm(w.rotate(v.normal)), uv: v.uv }).collect();
+        return verts_map(verts.clone(), &w);
     }
     let mats: Vec<Transform> = mesh
         .bones
@@ -585,9 +602,11 @@ pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashM
     mesh.raw
         .iter()
         .zip(&mesh.uvs)
-        .map(|((pos, nrm, bi, wts), uv)| {
+        .enumerate()
+        .map(|(i, ((pos, nrm, bi, wts), uv))| {
             let mut p = [0.0f32; 3];
             let mut n = [0.0f32; 3];
+            let mut rotation = [0.0;9];
             let mut total = 0.0;
             for k in 0..4 {
                 let w = wts[k];
@@ -597,6 +616,9 @@ pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashM
                 let Some(m) = mats.get(bi[k] as usize) else { continue };
                 let tp = m.transform_point(*pos);
                 let tn = m.rotate(*nrm);
+                if mesh.surface.lighting.msn {
+                    for (dst, r) in rotation.iter_mut().zip(m.rot) { *dst += w*r; }
+                }
                 for a in 0..3 {
                     p[a] += tp[a] * w;
                     n[a] += tn[a] * w;
@@ -605,7 +627,8 @@ pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashM
             }
             if total <= 0.0 {
                 p = root.transform_point(*pos);
-                n = *nrm;
+                n = root.rotate(*nrm);
+                rotation = root.rot;
             } else if total != 1.0 {
                 // Bone matrices already contain world translation. Even half-float
                 // rounding error scales that translation differently per vertex.
@@ -613,9 +636,16 @@ pub fn skin(mesh: &SkinMesh, model: &[Transform], root: &Transform, phys: &HashM
                     p[a] /= total;
                 }
             }
-            MeshVertex { pos: p, normal: norm(n), uv: *uv }
+            MeshVertex { pos: p, normal: norm(n), rotation, uv: *uv, color: mesh.colors.get(i).copied().unwrap_or([1.0; 4]) }
         })
         .collect()
+}
+
+fn use_blending(m: &aether_core::mesh::RenderMesh) -> bool {
+    // Eyelashes and eye shells are commonly plain alpha-blended shapes.
+    // The eye environment shader itself uses alpha for reflections.
+    m.blend == aether_core::mesh::BlendMode::Additive || (m.blend == aether_core::mesh::BlendMode::Alpha
+        && (!m.lighting.hair_tint || m.alpha_test.is_none()) && !m.lighting.eye)
 }
 
 fn tint_of(m: &aether_core::mesh::RenderMesh) -> Tint {
@@ -636,26 +666,30 @@ fn tint_of(m: &aether_core::mesh::RenderMesh) -> Tint {
 /// `b² + 2·t·b·(1−b)` (the face takes t per texel from its facetint map,
 /// falling back to a `#skin` tone when the map is missing); `#mul=r,g,b`
 /// multiplies (hair).
-pub fn load_texture(vfs: &Vfs, key: &str) -> Option<(u32, u32, Vec<u8>)> {
+pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels> {
     let mut parts = key.split('#');
     let path = parts.next()?;
     let read = |p: &str| {
         let bytes = vfs.read(p).ok().or_else(|| vfs.read(&format!("textures/{p}")).ok())?;
-        let img = aether_core::dds::decode_capped(&bytes, 1024).ok()?;
-        Some((img.width, img.height, img.rgba))
+        aether_core::preview::Pixels::decode(&bytes, 2048).ok()
     };
-    let (w, h, mut rgba) = read(path)?;
+    let mut pixels = read(path)?;
+    let (w, h) = (pixels.image.width, pixels.image.height);
+
     let parse = |v: &str| {
         let c: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
         (c.len() == 3).then(|| [c[0], c[1], c[2]])
     };
     let curve = |b: f32, t: f32| (b * b + 2.0 * t * b * (1.0 - b)).clamp(0.0, 1.0);
     let ops: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
+    aether_core::face_tint::bake(&ops, &mut pixels.image, &read);
+    let rgba = &mut pixels.image.rgba;
     let face = ops.iter().find(|(k, _)| *k == "face").and_then(|(_, v)| read(v));
     for (k, v) in &ops {
         match *k {
             "face" => {
-                let Some((tw, th, tint)) = &face else { continue };
+                let Some(map) = &face else { continue };
+                let (tw, th, tint) = (&map.image.width, &map.image.height, &map.image.rgba);
                 for y in 0..h {
                     let ty = (y as u64 * *th as u64 / h as u64) as u32;
                     for x in 0..w {
@@ -691,11 +725,11 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(dir) = std::env::var_os("SDS_TEX_DUMP") {
         let name: String = key.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
         let name = &name[name.len().saturating_sub(120)..];
-        if let Some(png) = aether_core::png::encode_rgba(w, h, &rgba) {
+        if let Some(png) = aether_core::png::encode_rgba(w, h, rgba) {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png);
         }
     }
-    Some((w, h, rgba))
+    Some(pixels)
 }
 
 /// The game's weight morph: a `_0.nif`/`_1.nif` pair lerped by NPC weight

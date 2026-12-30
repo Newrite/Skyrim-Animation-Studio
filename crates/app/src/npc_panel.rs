@@ -11,6 +11,7 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
     };
     let db = loaded.db.clone();
 
+    crate::outfit::panel(app, ui);
     // Current character.
     let mut clear = false;
     let mut rebuild = false;
@@ -66,6 +67,7 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
                 clear = true;
             }
         }
+        None if app.outfit.is_some() => { ui.label(sds_i18n::t!("Примерка NIF", "Outfit preview")); }
         None => {
             ui.label(sds_i18n::t!("Показано тело по умолчанию для папки клипа. Выберите NPC:", "Showing the default body for the clip folder. Pick an NPC:"));
         }

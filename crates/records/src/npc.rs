@@ -269,6 +269,12 @@ impl Db {
     }
 
     pub fn npc_look(&self, k: FormKey) -> Option<NpcLook> {
+        self.look_with_slots(k, None)
+    }
+
+    /// Re-evaluate the race skin under a temporary set of armor slots.
+    /// This restores hands and feet hidden by the NPC's normal outfit.
+    pub fn look_with_slots(&self, k: FormKey, preview: Option<u32>) -> Option<NpcLook> {
         let npc = self.rec_sig(k, b"NPC_")?;
         let mut notes = Vec::new();
         let traits_key = self.template_for(k, 0x01);
@@ -386,7 +392,9 @@ impl Db {
         let mut parts = Vec::new();
         let mut used = 0u32;
         let outfit = inv.first(b"DOFT").and_then(|d| u32_at(d, 0)).and_then(|raw| self.link(inv, raw));
-        if let Some(o) = outfit.and_then(|o| self.rec_sig(o, b"OTFT")) {
+        if let Some(slots) = preview {
+            used = slots;
+        } else if let Some(o) = outfit.and_then(|o| self.rec_sig(o, b"OTFT")) {
             if let Some(list) = o.first(b"INAM") {
                 let mut items = Vec::new();
                 for c in list.chunks_exact(4) {

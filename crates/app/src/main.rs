@@ -4,6 +4,10 @@ mod app;
 mod audio;
 mod body_fx;
 mod character;
+mod body_morph;
+mod outfit;
+mod player;
+mod strain;
 mod combo;
 mod combo_panel;
 mod doc;
@@ -63,6 +67,11 @@ fn main() -> eframe::Result {
         save_project: None,
     });
 
+    let angle = |s: &str| arg(s).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    let cam_pitch = angle("--pitch");
+    let cam_fov = angle("--vfov");
+    let cam_height = angle("--height");
+    let no_grid = std::env::args().any(|a| a == "--no-grid");
     let cam_dist = arg("--dist").and_then(|v| v.parse::<f32>().ok());
     let cam_yaw = arg("--yaw").and_then(|v| v.parse::<f32>().ok());
     let show_skeleton = args.iter().any(|a| a == "--skeleton");
@@ -79,7 +88,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("SDS Anim Studio")
-            .with_inner_size([1600.0, 950.0])
+            .with_inner_size(if args.iter().any(|a|a=="--wide"){[1720.0,795.0]}else{[1600.0,950.0]})
             .with_min_inner_size([1024.0, 600.0])
             .with_drag_and_drop(true),
         ..Default::default()
@@ -105,6 +114,10 @@ fn main() -> eframe::Result {
             if let Some(y) = cam_yaw {
                 app.camera.yaw = y.to_radians();
             }
+            if let Some(fov) = cam_fov { app.camera.fov = fov.clamp(15., 100.); }
+            if let Some(p) = cam_pitch { app.camera.pitch = p.to_radians().clamp(-1.4,1.4); }
+            if let Some(z) = cam_height { app.camera.target[2] = z; app.scene.follow = false; }
+            if no_grid { app.scene.show_grid = false; }
             app.scene.show_skeleton = show_skeleton;
             let tab = match focus_tab.as_deref() {
                 Some("npc") => Some(app::Tab::Npc),
@@ -132,7 +145,9 @@ fn main() -> eframe::Result {
             if let (Some(list), Some(dir)) = (arg("--export-batch"), arg("--export-dir")) {
                 match export::Batch::from_file(std::path::Path::new(&list), dir.into()) {
                     Ok(mut b) => {
-                        b.npc = arg("--npc").or_else(|| Some(app.settings.export.npc.clone()));
+                        // An explicit player preset or a project already supplies an actor.
+                        let use_default = open_project.is_none() && arg("--preset").is_none();
+                        b.npc = arg("--npc").or_else(|| use_default.then(|| app.settings.export.npc.clone()));
                         app.batch = Some(b);
                     }
                     Err(e) => eprintln!("BATCH {list}: {e}"),

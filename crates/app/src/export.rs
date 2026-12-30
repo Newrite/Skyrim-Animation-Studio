@@ -43,13 +43,29 @@ impl Default for ExportOpts {
 }
 
 /// Skinned meshes of every actor at time `t`, in place (no root motion).
-fn skinned_at(app: &StudioApp, t: f32) -> Option<Vec<Skinned>> {
+fn skinned_at(app: &mut StudioApp, t: f32) -> Option<Vec<Skinned>> {
     app.character.as_ref()?;
-    let root = crate::sds_path::root(crate::sds_path::npc_scale(app), false, None, t);
-    Some(crate::paired::skin_all_with(app, t, &root, false))
+    let scale = crate::sds_path::npc_scale(app);
+    let at = |s| crate::sds_path::root(scale, false, None, s);
+    crate::smp::update(app, t, &at);
+    Some(crate::paired::skin_all(app, t, &at(t)))
+}
+
+/// Export is in-place. Preserve the viewport's moving-root simulation and
+/// restore it even when a mesh is missing or the file could not be written.
+fn with_export_pose<T>(app: &mut StudioApp, draw: impl FnOnce(&mut StudioApp) -> T) -> T {
+    let saved = std::mem::take(&mut app.smp);
+    let bones = app.character.as_mut().map(|c| std::mem::take(&mut c.phys));
+    let value = draw(app);
+    if let (Some(c), Some(phys)) = (app.character.as_mut(), bones) {
+        c.phys = phys;
+    }
+    app.smp = saved;
+    value
 }
 
 struct View {
+    eye: [f32; 3],
     view_proj: [f32; 16],
     light: [f32; 3],
 }
@@ -82,6 +98,39 @@ fn posed<R>(app: &mut StudioApp, segs: &mut [Animation], at: At, f: impl FnOnce(
     }
 }
 
+/// Some SMP collision planes are ordinary alpha-blended shapes with a
+/// transparent DDS. Retain them for simulation but ignore their empty pixels
+/// when framing a clip. Opaque shaders can use texture alpha for other data.
+fn alpha_ceiling(rgba: &[u8]) -> u8 {
+    rgba.chunks_exact(4).map(|p| p[3]).max().unwrap_or(255)
+}
+
+fn contributes(mesh: &Skinned, vfs: Option<&sds_vfs::Vfs>, cache: &mut std::collections::HashMap<String, u8>) -> bool {
+    if !mesh.blend && mesh.alpha_test <= 0. {
+        return true;
+    }
+    let peak = *cache.entry(mesh.texture.clone()).or_insert_with(|| {
+        let Some(p) = vfs.and_then(|v| crate::character::load_texture(v, &mesh.texture)) else { return 255 };
+        let mut peak = alpha_ceiling(&p.image.rgba);
+        for (_, _, level) in &p.lower {
+            peak = peak.max(alpha_ceiling(level));
+        }
+        if peak == 0 && std::env::var_os("SDS_SHAPES").is_some() {
+            eprintln!("EXTENT transparent {}", mesh.texture);
+        }
+        peak
+    });
+    let opacity = peak as f32 / 255. * mesh.surface.tint[3];
+    opacity > 0. && opacity >= mesh.alpha_test
+}
+
+#[test]
+fn invisible_texels_do_not_expand_export_bounds() {
+    assert_eq!(alpha_ceiling(&[255, 255, 255, 0, 1, 2, 3, 0]), 0);
+    assert_eq!(alpha_ceiling(&[0, 0, 0, 0, 1, 2, 3, 17]), 17);
+    assert_eq!(alpha_ceiling(&[]), 255);
+}
+
 /// Orthographic camera that fits the character at all `times`.
 fn frame_view(app: &mut StudioApp, segs: &mut [Animation], opts: &ExportOpts, times: &[At]) -> Option<View> {
     let (yaw, pitch) = (opts.yaw.to_radians(), opts.pitch.to_radians());
@@ -90,9 +139,14 @@ fn frame_view(app: &mut StudioApp, segs: &mut [Animation], opts: &ExportOpts, ti
     let eye = [center[0] + dir[0] * 1000.0, center[1] + dir[1] * 1000.0, center[2] + dir[2] * 1000.0];
     let view = look_at(eye, center, [0.0, 0.0, 1.0]);
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
+    let mut peaks = std::collections::HashMap::new();
     for &at in times {
         for mesh in posed(app, segs, at, |app, t| skinned_at(app, t))? {
-            for v in mesh.verts.iter().step_by(3) {
+            if !contributes(&mesh, vfs.as_deref(), &mut peaks) {
+                continue;
+            }
+            for v in &mesh.verts {
                 let p = v.pos;
                 for (r, l) in [0usize, 1, 2].iter().zip(0..3) {
                     let q = view[*r] * p[0] + view[4 + r] * p[1] + view[8 + r] * p[2] + view[12 + r];
@@ -130,8 +184,8 @@ fn frame_view(app: &mut StudioApp, segs: &mut [Animation], opts: &ExportOpts, ti
     o[13] = -(tp + b) / (tp - b);
     o[14] = n / (n - f);
     o[15] = 1.0;
-    let light = [dir[0] * 0.8 + dir[1] * 0.35, dir[1] * 0.8 - dir[0] * 0.35, 0.9];
-    Some(View { view_proj: mat_mul(&o, &view), light })
+    let light = app.scene.studio.direction(dir);
+    Some(View { eye, view_proj: mat_mul(&o, &view), light })
 }
 
 fn render_at(app: &mut StudioApp, segs: &mut [Animation], view: &View, at: At, size: u32, opts: &ExportOpts) -> Option<Vec<u8>> {
@@ -152,9 +206,9 @@ fn render_at(app: &mut StudioApp, segs: &mut [Animation], view: &View, at: At, s
         }
     }
     let meshes: Vec<DrawMesh> = skinned.iter().map(|s| s.draw()).collect();
-    let frame = Frame { view_proj: view.view_proj, light: view.light, meshes, lines: Vec::new(), overlay: Vec::new(), fx: Vec::new(), shells: Vec::new(), clear: [0.0; 3], clear_alpha: 0.0, ambient: opts.ambient };
+    let frame = Frame { room:app.room.as_ref().filter(|_|app.scene.use_stage_lighting).and_then(|r|r.lighting.as_ref()), eye: view.eye, studio: app.scene.studio, view_proj: view.view_proj, light: view.light, meshes, lines: Vec::new(), overlay: Vec::new(), fx: Vec::new(), shells: Vec::new(), clear: [0.0; 3], clear_alpha: 0.0, ambient: opts.ambient };
     let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
-    let mut load = |path: &str| -> Option<(u32, u32, Vec<u8>)> {
+    let mut load = |path: &str| -> Option<aether_core::preview::Pixels> {
         let img = crate::character::load_texture(vfs.as_ref()?, path);
         if img.is_none() && std::env::var_os("SDS_TEX_DEBUG").is_some() {
             eprintln!("TEX missing {path}");
@@ -205,15 +259,17 @@ pub fn export_png(app: &mut StudioApp, path: &Path, t: Option<f32>, segs: &mut [
         return Err(sds_i18n::t!("персонаж не загружен", "no character loaded").into());
     }
     crate::paired::sync(app);
-    let seg = pose_segment(segs);
-    let mid = segs.get(seg).map_or(duration(app), |a| a.duration) * 0.5;
-    let at = At { seg, t: t.unwrap_or(mid) };
-    // Framed over the whole timeline, so a PNG matches its GIF.
-    let (times, _) = gif_times(app, segs, opts);
-    let view = frame_view(app, segs, opts, &times).ok_or("empty mesh")?;
-    let rgba = render_at(app, segs, &view, at, opts.png_size, opts).ok_or("render failed")?;
-    let png = aether_core::png::encode_rgba(opts.png_size, opts.png_size, &rgba).ok_or("png encode")?;
-    std::fs::write(path, png).map_err(|e| e.to_string())
+    with_export_pose(app, |app| {
+        let seg = pose_segment(segs);
+        let mid = segs.get(seg).map_or(duration(app), |a| a.duration) * 0.5;
+        let at = At { seg, t: t.unwrap_or(mid) };
+        // Framed over the whole timeline, so a PNG matches its GIF.
+        let (times, _) = gif_times(app, segs, opts);
+        let view = frame_view(app, segs, opts, &times).ok_or("empty mesh")?;
+        let rgba = render_at(app, segs, &view, at, opts.png_size, opts).ok_or("render failed")?;
+        let png = aether_core::png::encode_rgba(opts.png_size, opts.png_size, &rgba).ok_or("png encode")?;
+        std::fs::write(path, png).map_err(|e| e.to_string())
+    })
 }
 
 /// Animated GIF of the whole clip (or of a sequence: enter, the loop once,
@@ -223,16 +279,18 @@ pub fn export_gif(app: &mut StudioApp, path: &Path, segs: &mut [Animation], opts
         return Err(sds_i18n::t!("персонаж не загружен", "no character loaded").into());
     }
     crate::paired::sync(app);
-    let (times, fps) = gif_times(app, segs, opts);
-    let view = frame_view(app, segs, opts, &times).ok_or("empty mesh")?;
-    let mut frames = Vec::with_capacity(times.len());
-    for &at in &times {
-        frames.push(render_at(app, segs, &view, at, opts.gif_size, opts).ok_or("render failed")?);
-    }
-    let delay = (100.0 / fps).round().max(2.0) as u16;
-    let bytes = gif::encode(opts.gif_size as u16, opts.gif_size as u16, &frames, delay);
-    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
-    Ok(frames.len())
+    with_export_pose(app, |app| {
+        let (times, fps) = gif_times(app, segs, opts);
+        let view = frame_view(app, segs, opts, &times).ok_or("empty mesh")?;
+        let mut frames = Vec::with_capacity(times.len());
+        for &at in &times {
+            frames.push(render_at(app, segs, &view, at, opts.gif_size, opts).ok_or("render failed")?);
+        }
+        let delay = (100.0 / fps).round().max(2.0) as u16;
+        let bytes = gif::encode(opts.gif_size as u16, opts.gif_size as u16, &frames, delay);
+        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+        Ok(frames.len())
+    })
 }
 
 /// Minimal GIF89a writer: one global palette (median cut over all frames),
@@ -485,6 +543,19 @@ pub fn run_batch(app: &mut StudioApp, ctx: &egui::Context) {
     ctx.request_repaint();
     if let Some(edid) = app.batch.as_mut().unwrap().npc.take().filter(|e| !e.is_empty()) {
         app.set_npc_by_edid(&edid, false);
+    }
+    if app.batch.as_ref().is_some_and(|b| b.next == 0) {
+        if let Some(outfit) = crate::outfit::Outfit::from_args() {
+            let generation = app.character_gen;
+            app.apply_outfit(outfit);
+            if app.character_gen == generation {
+                // A failed preview deliberately retains the last valid actor.
+                // Never export it under a new outfit's name.
+                let batch = app.batch.as_mut().unwrap();
+                batch.report.push("outfit;load failed;;0;0".into());
+                batch.next = batch.queries.len();
+            }
+        }
     }
     let (query, out) = {
         let b = app.batch.as_ref().unwrap();

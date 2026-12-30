@@ -50,6 +50,13 @@ pub struct SceneState {
 #[serde(default)]
 pub struct Project {
     pub version: u32,
+    pub stage: Option<PathBuf>,
+    pub stage_lighting: Option<bool>,
+    pub vertical_fov: Option<f32>,
+    pub strain: bool,
+    pub outfit: Option<crate::outfit::Outfit>,
+    pub studio: Option<(bool, f32, f32, f32, f32, u32)>,
+    pub lamp: Option<[f32; 8]>,
     pub mo2_dir: String,
     pub profile: String,
     pub source: Option<Source>,
@@ -80,6 +87,13 @@ pub fn capture(app: &StudioApp) -> Project {
     let s = &app.scene;
     Project {
         version: 1,
+        stage: app.room.as_ref().map(|r|r.path.clone()),
+        stage_lighting: Some(s.use_stage_lighting),
+        vertical_fov: Some(app.camera.fov),
+        strain:s.strain,
+        outfit: app.outfit.clone(),
+        lamp: Some(s.studio.lamp()),
+        studio: Some((s.studio.follow,s.studio.azimuth,s.studio.elevation,s.studio.key,s.studio.fill,s.studio.channel)),
         mo2_dir: app.settings.mo2_dir.clone(),
         profile: app.settings.profile.clone(),
         source: app.doc.as_ref().map(|d| match &d.source {
@@ -161,6 +175,9 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
             crate::oar_panel::add_external(app, Path::new(f));
         }
     }
+    if app.outfit.take().is_some() || (app.npc.is_some() && p.npc.is_none()) {
+        app.clear_npc();
+    }
     // NPC before the clip: opening a clip loads the folder body only without one.
     if let (Some(label), Some(l)) = (&p.npc, &app.loaded) {
         let db = l.db.clone();
@@ -188,6 +205,12 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
         Some(Source::Disk(path)) => app.open_disk_file(PathBuf::from(path)),
         None => {}
     }
+    app.room=None;
+    if let Some(path)=&p.stage { app.load_room(path); }
+    app.scene.strain = p.strain;
+    app.scene.use_stage_lighting = p.stage_lighting.unwrap_or(true);
+    app.camera.fov = p.vertical_fov.unwrap_or(45.).clamp(15.,100.);
+    if let Some(outfit) = &p.outfit { app.apply_outfit(outfit.clone()); }
     if let (Some(doc), Some(list)) = (&mut app.doc, &p.annos) {
         let annos: Vec<Anno> = list.iter().map(|(t, s, tr)| Anno { time: *t, text: s.clone(), track: *tr }).collect();
         if annos != doc.annos {
@@ -202,6 +225,15 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     }
     let s = &p.scene;
     let sc = &mut app.scene;
+    if let Some((follow,azimuth,elevation,key,fill,channel)) = p.studio {
+        sc.studio = aether_core::preview::Studio { follow, azimuth, elevation, key, fill, channel: channel.min(7), ..Default::default() };
+        if let Some([x,y,z,radius,r,g,b,power]) = p.lamp {
+            sc.studio.point = [x,y,z];
+            sc.studio.radius = radius;
+            sc.studio.color = [r,g,b];
+            sc.studio.power = power;
+        }
+    }
     sc.root_motion = s.root_motion;
     sc.show_path = s.show_path;
     sc.show_grid = s.show_grid;
@@ -253,6 +285,11 @@ mod tests {
     fn round_trip_file() {
         let p = Project {
             version: 1,
+            outfit: Some(crate::outfit::Outfit { paths: "meshes/armor/boots.nif".into(), ..Default::default() }),
+            studio: Some((false, 20., 60., 1., 0.5, 6)),
+            vertical_fov: Some(63.),
+            stage_lighting: Some(false),
+            lamp: Some([10., 20., 30., 100., 1., 0.5, 0.2, 2.]),
             source: Some(Source::Vfs("meshes/actors/character/animations/1hm_idle.hkx".into())),
             annos: Some(vec![(0.5, "HitFrame".into(), 0)]),
             npc: Some("Rebalance.esp|0x45243C".into()),
@@ -264,6 +301,11 @@ mod tests {
         let back = read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(back.time, 1.25);
+        assert_eq!(back.outfit, p.outfit);
+        assert_eq!(back.studio, p.studio);
+        assert_eq!(back.vertical_fov, p.vertical_fov);
+        assert_eq!(back.lamp, p.lamp);
+        assert_eq!(back.stage_lighting, p.stage_lighting);
         assert_eq!(back.annos.unwrap()[0].1, "HitFrame");
         assert!(matches!(back.source, Some(Source::Vfs(_))));
         // Old/partial files load with defaults.

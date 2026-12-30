@@ -14,15 +14,9 @@
 //! springs pull softly toward the equilibrium. Stiff springs keep a distance
 //! band, cone-twist constraints become angular limits.
 //!
-//! Collisions: every `per-triangle-shape` / `per-vertex-shape` names a NIF
-//! shape (often an undrawn one: coll_body_*, VirtualGround). Shapes whose
-//! bones are simulated push their vertices (spheres of margin × the bone's
-//! margin-multiplier) out of the triangles of keyframed shapes, front side
-//! only, up to `penetration` deep, when neither lists the other's tag in
-//! `no-collide-with-tag`. The push goes to the vertex's dynamic bones by
-//! weight (translation and turn). Between two moving shapes (cape against
-//! skirt) the push is shared: half to the vertex, half against the
-//! triangle's corners; cloth with penetration 0 is two-sided.
+//! Contacts use weighted vertex spheres against vertex spheres or triangles.
+//! Both shapes must permit the other's tags. Contact gradients distribute
+//! corrections to the simulated bones, including the triangle's corners.
 
 use crate::app::StudioApp;
 use crate::character::{BoneRef, Character};
@@ -163,6 +157,16 @@ fn len(a: [f32; 3]) -> f32 {
     (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
 }
 
+/// Minimum translation separating the two spheres along their center line.
+fn sphere_contact(p: [f32; 3], q: [f32; 3], radius: f32) -> Option<[f32; 3]> {
+    let separation = sub(p, q);
+    let distance = len(separation);
+    if distance >= radius || distance < 1e-6 {
+        return None;
+    }
+    Some(mul(separation, (radius - distance) / distance))
+}
+
 /// Rotation by `angle` about unit `axis`.
 fn axis_angle(axis: [f32; 3], angle: f32) -> M3 {
     let (s, c) = angle.sin_cos();
@@ -232,6 +236,9 @@ impl Frame {
 
 #[derive(Debug, Clone)]
 struct ShapeDef {
+    triangles: bool,
+    allow: Vec<String>,
+    thresholds: HashMap<String, f32>,
     name: String,
     margin: f32,
     penetration: f32,
@@ -241,8 +248,15 @@ struct ShapeDef {
 
 impl ShapeDef {
     fn collides_with(&self, o: &ShapeDef) -> bool {
-        let blocked = |a: &ShapeDef, b: &ShapeDef| a.no_collide.iter().any(|n| b.tags.iter().any(|t| t.eq_ignore_ascii_case(n)));
-        !blocked(self, o) && !blocked(o, self)
+        let permits = |a: &ShapeDef, b: &ShapeDef| {
+            let matches = |tag: &String| b.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+            if a.allow.is_empty() {
+                !a.no_collide.iter().any(matches)
+            } else {
+                a.allow.iter().any(matches)
+            }
+        };
+        permits(self, o) && permits(o, self)
     }
 }
 
@@ -415,12 +429,22 @@ pub fn read_config(root: &Element) -> Config {
                 }
                 "per-vertex-shape" | "per-triangle-shape" => {
                     *shapes += 1;
-                    let mut d = ShapeDef { name: c.attr("name").unwrap_or_default().to_string(), margin: 1.0, penetration: 1.0, tags: Vec::new(), no_collide: Vec::new() };
+                    let mut d = ShapeDef {
+                        triangles: c.name.eq_ignore_ascii_case("per-triangle-shape"),
+                        allow: Vec::new(),
+                        thresholds: HashMap::new(),
+                        name: c.attr("name").unwrap_or_default().to_string(), margin: 1.0, penetration: 1.0, tags: Vec::new(), no_collide: Vec::new() };
                     for x in &c.children {
                         match x.name.as_str() {
                             "margin" => d.margin = num(&x.text),
-                            "penetration" => d.penetration = num(&x.text),
+                            "penetration" | "prenetration" => d.penetration = num(&x.text),
                             "tag" => d.tags.push(x.text.trim().to_string()),
+                            "can-collide-with-tag" => d.allow.push(x.text.trim().to_string()),
+                            "weight-threshold" => {
+                                if let Some(name) = x.attr("bone") {
+                                    d.thresholds.insert(name.to_ascii_lowercase(), num(&x.text));
+                                }
+                            }
                             "no-collide-with-tag" => d.no_collide.push(x.text.trim().to_string()),
                             _ => {}
                         }
@@ -486,8 +510,17 @@ struct Shape {
     sample: Vec<usize>,
 }
 
+impl Shape {
+    fn threshold(&self, slot: usize) -> f32 {
+        self.mesh.bone_names.get(slot)
+            .and_then(|name| self.def.thresholds.get(&name.to_ascii_lowercase()))
+            .copied().unwrap_or_default()
+    }
+}
+
 /// Fixed triangles, in a grid (big ones, like the ground, apart).
 struct Tris {
+    multipliers: Vec<f32>,
     v: Vec<[f32; 3]>,
     tris: Vec<[u32; 3]>,
     /// (cell key, triangle), sorted by key.
@@ -547,7 +580,7 @@ pub struct System {
 }
 
 fn find_bone(c: &Character, name: &str) -> Option<BoneRef> {
-    for m in &c.meshes {
+    for m in c.meshes.iter().chain(&c.coll_meshes) {
         if let Some(i) = m.bone_names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
             return m.bones.get(i).map(|b| b.0);
         }
@@ -642,7 +675,23 @@ impl System {
         // Collision shapes: the character's skinned shapes by name.
         for (file, cfg) in cfgs {
             for d in &cfg.shapes {
-                let mesh = c.meshes.iter().chain(&c.coll_meshes).find(|m| m.shape.eq_ignore_ascii_case(&d.name) && !m.raw.is_empty());
+                let meshes = || c.meshes.iter().chain(&c.coll_meshes).filter(|m| !m.raw.is_empty());
+                let mut mesh = meshes().find(|m| m.shape.eq_ignore_ascii_case(&d.name));
+                // RaceMenu can prefix the name of a separately loaded head part.
+                // Keep explicit declarations authoritative and avoid double contacts.
+                if mesh.is_none() {
+                    if let Some(base) = d.name.strip_prefix("_BDO_") {
+                        if !cfg.shapes.iter().any(|other| other.name.eq_ignore_ascii_case(base)) {
+                            let mut matches = meshes().filter(|m| m.shape.eq_ignore_ascii_case(base));
+                            if let (Some(candidate), None) = (matches.next(), matches.next()) {
+                                mesh = Some(candidate);
+                                s.notes.push(sds_i18n::tf!(
+                                    "{file}: форма столкновений «{}» привязана к «{base}»",
+                                    "{file}: collision shape «{}» bound to «{base}»", d.name));
+                            }
+                        }
+                    }
+                }
                 let Some(mesh) = mesh else {
                     s.notes.push(sds_i18n::tf!("{file}: форма столкновений «{}» не найдена среди шейпов", "{file}: collision shape «{}» not found among the shapes", d.name));
                     continue;
@@ -694,13 +743,42 @@ impl System {
         }
     }
 
+    /// Skin the radius with the same weights as the vertex position.
+    fn multiplier(&self, shape: &Shape, vertex: usize) -> f32 {
+        let (_, _, indices, weights) = shape.mesh.raw[vertex];
+        let mut total = 0.0;
+        let mut radius = 0.0;
+        for (slot, weight) in indices.into_iter().zip(weights) {
+            if weight <= 0.0 { continue; }
+            let factor = shape.slot_body.get(slot as usize).copied().flatten()
+                .map_or(1.0, |i| self.bodies[i].margin_mult * self.bodies[i].scale.abs());
+            radius += weight * factor;
+            total += weight;
+        }
+        if total > 0.0 { radius / total } else { 1.0 }
+    }
+
     /// A shape's triangles where its bones are now, in a grid.
     fn build_tris(&self, sh: &Shape, pose: &Pose) -> Tris {
         let v: Vec<[f32; 3]> = self.skin_shape(sh, pose, None).into_iter().map(|x| x.1).collect();
-        let tris: Vec<[u32; 3]> = sh.mesh.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        let multipliers: Vec<_> = (0..v.len()).map(|i| self.multiplier(sh, i)).collect();
+        let tris: Vec<[u32; 3]> = if sh.def.triangles {
+            sh.mesh.indices.chunks_exact(3)
+                .filter(|t| t.iter().all(|&i| (i as usize) < v.len()))
+                .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect()
+        } else {
+            (0..v.len() as u32).map(|i| [i; 3]).collect()
+        };
         let mut grid: Vec<(u64, u32)> = Vec::with_capacity(tris.len() * 4);
         let mut large = Vec::new();
-        let pad = if sh.dynamic { 1.0 } else { 4.0 } + sh.def.margin;
+        let pad = self.shapes.iter().map(|shape| {
+            let scale = shape.slot_body.iter().flatten()
+                .map(|&i| self.bodies[i].scale.abs() * self.bodies[i].margin_mult)
+                .fold(1.0, f32::max);
+            shape.def.margin * scale
+        }).fold(0.0, f32::max);
+        let pad = pad + sh.def.margin.max(sh.def.penetration.abs())
+            * multipliers.iter().copied().fold(1.0, f32::max);
         for (ti, t) in tris.iter().enumerate() {
             let (a, b, c) = (v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
             let lo = cell([a[0].min(b[0]).min(c[0]) - pad, a[1].min(b[1]).min(c[1]) - pad, a[2].min(b[2]).min(c[2]) - pad]);
@@ -718,7 +796,6 @@ impl System {
             }
         }
         grid.sort_unstable();
-        let pad = 8.0;
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
         for p in &v {
@@ -730,7 +807,7 @@ impl System {
         if std::env::var_os("SDS_SMP_DEBUG").is_some() && self.time < DT * 1.5 {
             eprintln!("SMPSHAPE {} dynamic={} verts={} tris={} large={} cells={}", sh.def.name, sh.dynamic, v.len(), tris.len(), large.len(), grid.len());
         }
-        Tris { v, tris, grid, large, lo, hi }
+        Tris { v, tris, grid, large, lo, hi, multipliers }
     }
 
     /// Which shapes each moving shape may touch (tags).
@@ -742,7 +819,8 @@ impl System {
                 if !d.dynamic {
                     return Vec::new();
                 }
-                (0..n).filter(|&ki| ki != di && d.def.collides_with(&self.shapes[ki].def)).collect()
+                (0..n).filter(|&ki| ki != di && d.def.collides_with(&self.shapes[ki].def)
+                    && (self.shapes[ki].def.triangles || !self.shapes[ki].dynamic || di < ki)).collect()
             })
             .collect()
     }
@@ -762,10 +840,8 @@ impl System {
             .collect()
     }
 
-    /// Push the moving shapes' vertices out of other shapes' triangles: the
-    /// fixed ones (the vertex takes the whole push) and other moving ones
-    /// (cape against skirt: half to the vertex, half against the triangle,
-    /// spread over its corners). Cloth with penetration 0 is two-sided.
+    /// Collect contacts before applying mass-weighted corrections.
+    /// Zero penetration is two-sided.
     fn collide(&mut self, pose: &Pose, fixed: &[Option<Tris>]) {
         self.contacts = 0;
         if fixed.is_empty() {
@@ -773,7 +849,8 @@ impl System {
         }
         let n = self.shapes.len();
         let partners = self.partners();
-        let mut pushes: Vec<(usize, [f32; 3], [f32; 3])> = Vec::new();
+        let mut contacts = Vec::new();
+        let mut influences = Vec::new();
         let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
         for di in 0..n {
             if partners[di].is_empty() {
@@ -783,9 +860,12 @@ impl System {
             let verts = self.skin_shape(d, pose, Some(&d.sample));
             for (vi, p) in verts {
                 let (_, _, bi, wts) = &d.mesh.raw[vi];
-                // The vertex's own radius: its heaviest bone's multiplier.
-                let heavy = (0..4).max_by(|&x, &y| wts[x].total_cmp(&wts[y])).unwrap_or(0);
-                let mult = d.slot_body.get(bi[heavy] as usize).copied().flatten().map_or(1.0, |i| self.bodies[i].margin_mult);
+                if !(0..4).any(|k| wts[k] > d.threshold(bi[k] as usize)
+                    && d.slot_body.get(bi[k] as usize).copied().flatten()
+                        .is_some_and(|i| self.bodies[i].inv_mass > 0.0)) {
+                    continue;
+                }
+                let radius = d.def.margin * self.multiplier(d, vi);
                 // (push, moving obstacle: shape, triangle, barycentrics)
                 let mut best: Option<([f32; 3], Option<(usize, [u32; 3], [f32; 3])>)> = None;
                 for &ki in &partners[di] {
@@ -794,12 +874,21 @@ impl System {
                     if (0..3).any(|a| p[a] < tr.lo[a] || p[a] > tr.hi[a]) && tr.large.is_empty() {
                         continue;
                     }
-                    let r = d.def.margin * mult + k.def.margin;
-                    let two_sided = k.dynamic && k.def.penetration <= 0.0;
-                    let pen = if k.def.penetration > 0.0 { k.def.penetration } else { 1.0 };
                     for ti in tr.near(p).iter().map(|e| e.1).chain(tr.large.iter().copied()) {
                         let t = tr.tris[ti as usize];
                         let (a, b, c) = (tr.v[t[0] as usize], tr.v[t[1] as usize], tr.v[t[2] as usize]);
+                        let factor = (tr.multipliers[t[0] as usize] + tr.multipliers[t[1] as usize]
+                            + tr.multipliers[t[2] as usize]) / 3.0;
+                        let r = radius + k.def.margin * factor;
+                        if !k.def.triangles {
+                            let Some(push) = sphere_contact(p, a, r) else { continue };
+                            if best.as_ref().is_none_or(|b| len(b.0) < len(push)) {
+                                best = Some((push, k.dynamic.then_some((ki, t, [1.0, 0.0, 0.0]))));
+                            }
+                            continue;
+                        }
+                        let penetration = k.def.penetration * factor;
+                        let two_sided = penetration.abs() < f32::EPSILON;
                         let (e1, e2) = (sub(b, a), sub(c, a));
                         let nrm = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
                         let nl = len(nrm);
@@ -807,12 +896,13 @@ impl System {
                             continue;
                         }
                         let mut nn = mul(nrm, 1.0 / nl);
+                        if penetration < 0.0 { nn = mul(nn, -1.0); }
                         let mut dist = dot(sub(p, a), nn);
                         if two_sided && dist < 0.0 {
                             nn = mul(nn, -1.0);
                             dist = -dist;
                         }
-                        if dist >= r || dist <= -pen {
+                        if dist >= r || dist < -penetration.abs() {
                             continue;
                         }
                         // Inside the triangle (barycentric of the projection)?
@@ -834,13 +924,13 @@ impl System {
                     }
                 }
                 let Some((push, other)) = best else { continue };
-                let share = if other.is_some() { 0.5 } else { 1.0 };
+                let start = influences.len();
                 for k in 0..4 {
-                    if wts[k] <= 0.0 {
+                    if wts[k] <= d.threshold(bi[k] as usize) {
                         continue;
                     }
                     if let Some(i) = d.slot_body.get(bi[k] as usize).copied().flatten().filter(|&i| self.bodies[i].inv_mass > 0.0) {
-                        pushes.push((i, p, mul(push, wts[k] * share)));
+                        influences.push((i, p, wts[k]));
                     }
                 }
                 if let Some((ki, t, bary)) = other {
@@ -848,41 +938,73 @@ impl System {
                     for (corner, &ri) in t.iter().enumerate() {
                         let (_, _, cbi, cw) = &k.mesh.raw[ri as usize];
                         for s in 0..4 {
-                            if cw[s] <= 0.0 {
+                            if cw[s] <= k.threshold(cbi[s] as usize) {
                                 continue;
                             }
                             if let Some(i) = k.slot_body.get(cbi[s] as usize).copied().flatten().filter(|&i| self.bodies[i].inv_mass > 0.0) {
-                                pushes.push((i, tr.v[ri as usize], mul(push, -0.5 * bary[corner] * cw[s])));
+                                influences.push((i, tr.v[ri as usize], -bary[corner] * cw[s]));
                             }
                         }
                     }
                 }
+                contacts.push((start..influences.len(), push));
             }
         }
-        self.contacts = pushes.len();
-        for (i, point, delta) in pushes {
-            self.push(i, point, delta);
+        self.contacts = contacts.len();
+        let mut gradients = Vec::new();
+        for (range, push) in contacts {
+            self.resolve_contact(&influences[range], push, &mut gradients);
         }
     }
 
-    /// Move body `i`'s material point `point` by `delta` (one body, XPBD).
-    fn push(&mut self, i: usize, point: [f32; 3], delta: [f32; 3]) {
-        let c = len(delta);
-        if c < 1e-6 {
-            return;
+    /// The skinned point is a weighted sum of bone points. Combine all
+    /// contributions of a shared bone before computing the effective mass.
+    fn resolve_contact(
+        &mut self,
+        influences: &[(usize, [f32; 3], f32)],
+        push: [f32; 3],
+        gradients: &mut Vec<(usize, f32, [f32; 3])>,
+    ) {
+        let depth = len(push);
+        if depth < 1e-6 { return; }
+        let normal = mul(push, 1.0 / depth);
+        gradients.clear();
+        for &(i, point, weight) in influences {
+            let r = sub(point, self.bodies[i].f.p);
+            let torque = mul([
+                r[1] * normal[2] - r[2] * normal[1],
+                r[2] * normal[0] - r[0] * normal[2],
+                r[0] * normal[1] - r[1] * normal[0],
+            ], weight);
+            if let Some((_, linear, angular)) = gradients.iter_mut().find(|g| g.0 == i) {
+                *linear += weight;
+                *angular = add(*angular, torque);
+            } else {
+                gradients.push((i, weight, torque));
+            }
         }
-        let n = mul(delta, 1.0 / c);
-        let (wm, wi) = (self.wm(i), self.wi(i));
-        let b = &mut self.bodies[i];
-        let r = sub(point, b.f.p);
-        let rn = [r[1] * n[2] - r[2] * n[1], r[2] * n[0] - r[0] * n[2], r[0] * n[1] - r[1] * n[0]];
-        let w = wm + wi * (rn[0] * rn[0] + rn[1] * rn[1] + rn[2] * rn[2]);
-        if w <= 0.0 {
-            return;
+        let inverse_mass: f32 = gradients.iter().map(|&(i, linear, angular)| {
+            self.wm(i) * linear * linear + self.wi(i) * len(angular).powi(2)
+        }).sum();
+        if inverse_mass < 1e-8 { return; }
+        // Tiny residual weights can otherwise magnify a single contact
+        // into a large displacement when most of the vertex is pinned.
+        let impulse = depth / inverse_mass;
+        let max_motion = gradients.iter().map(|&(i, linear, _)| {
+            self.wm(i) * linear.abs() * impulse
+        }).fold(0.0, f32::max);
+        let impulse = if max_motion > depth * 2.0 {
+            impulse * (depth * 2.0 / max_motion)
+        } else {
+            impulse
+        };
+        for &(i, linear, angular) in gradients.iter() {
+            let translation = mul(normal, impulse * self.wm(i) * linear);
+            let rotation = mul(angular, impulse * self.wi(i));
+            let body = &mut self.bodies[i];
+            body.f.p = add(body.f.p, translation);
+            body.f.r = orthonormalize(&mm(&from_rot_vec(rotation), &body.f.r));
         }
-        let l = c / w;
-        b.f.p = add(b.f.p, mul(n, l * wm));
-        b.f.r = orthonormalize(&mm(&from_rot_vec(mul(rn, l * wi)), &b.f.r));
     }
 
     fn set_inertia(&mut self) {
@@ -942,7 +1064,10 @@ impl System {
         for k in 1..=SUBSTEPS {
             let f = k as f32 / n;
             for b in self.bodies.iter_mut().filter(|b| b.inv_mass == 0.0) {
-                let (a, z) = (Frame::of(&Character::world(from.model, &from.root, &b.bone)), Frame::of(&Character::world(pose.model, &pose.root, &b.bone)));
+                let start = Character::world(from.model, &from.root, &b.bone);
+                let end = Character::world(pose.model, &pose.root, &b.bone);
+                b.scale = start.s + (end.s - start.s) * f;
+                let (a, z) = (Frame::of(&start), Frame::of(&end));
                 let rel = rot_vec(&mm(&z.r, &mt(&a.r)));
                 b.f = Frame { r: orthonormalize(&mm(&from_rot_vec(mul(rel, f)), &a.r)), p: add(a.p, mul(sub(z.p, a.p), f)) };
             }
@@ -1151,6 +1276,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sphere_contact_separates_only_overlapping_vertices() {
+        let center = [1.0, 0.0, 0.0];
+        let other = [0.0; 3];
+        assert_eq!(sphere_contact(center, other, 1.0), None);
+        assert_eq!(sphere_contact(center, other, 1.5), Some([0.5, 0.0, 0.0]));
+        assert_eq!(sphere_contact(other, center, 1.5), Some([-0.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn collision_filters_are_mutual() {
+        let xml = r#"<system>
+            <per-vertex-shape name="hair">
+                <tag>Hair</tag><can-collide-with-tag>head</can-collide-with-tag>
+                <weight-threshold bone="Root">0.25</weight-threshold>
+            </per-vertex-shape>
+            <per-triangle-shape name="head"><tag>Head</tag><prenetration>-2</prenetration></per-triangle-shape>
+            <per-triangle-shape name="body"><tag>Body</tag></per-triangle-shape>
+            <per-triangle-shape name="blocked"><tag>Head</tag><no-collide-with-tag>Hair</no-collide-with-tag></per-triangle-shape>
+        </system>"#;
+        let config = read_config(&parse_xml(xml).unwrap());
+        let hair = &config.shapes[0];
+        assert!(!hair.triangles);
+        assert!(config.shapes[1].triangles);
+        assert_eq!(config.shapes[1].penetration, -2.0);
+        assert_eq!(hair.thresholds["root"], 0.25);
+        assert!(hair.collides_with(&config.shapes[1]));
+        assert!(!hair.collides_with(&config.shapes[2]));
+        assert!(!hair.collides_with(&config.shapes[3]));
+    }
+
+    #[test]
     fn reads_hdt_xml() {
         let x = r#"<?xml version="1.0"?>
 <system><!-- k -->
@@ -1172,6 +1328,35 @@ mod tests {
         assert_eq!(s.ang[1][0], 0.1);
         assert_eq!(cfg.shapes.len(), 1);
         assert_eq!(cfg.shapes[0].tags, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn contact_uses_combined_skin_weights() {
+        let body = |name: &str, p: [f32; 3], inv_mass: f32| Body {
+            name: name.into(),
+            bone: BoneRef { havok: None, rel: Transform::from_av(p, I3, 1.0) },
+            inv_mass,
+            lin_damp: 0.95,
+            ang_damp: 0.95,
+            gravity: 1.0,
+            f: Frame { r: I3, p },
+            prev: Frame { r: I3, p },
+            v: [0.0; 3],
+            w: [0.0; 3],
+            scale: 1.0,
+            depth: 0,
+            inv_inertia: 0.0,
+            margin_mult: 1.0,
+        };
+        let mut contact = System { bodies: vec![body("root", [0.0; 3], 0.0), body("a", [10.0, 0.0, 0.0], 1.0), body("b", [20.0, 0.0, 0.0], 1.0)], ..Default::default() };
+        let p = [10.0, 0.0, 0.0];
+        let q = [20.0, 0.0, 0.0];
+        let mut gradients = Vec::new();
+        contact.resolve_contact(&[(1, p, 0.5), (2, q, 0.5)], [1.0, 0.0, 0.0], &mut gradients);
+        assert_eq!(contact.bodies[1].f.p[0], 11.0);
+        assert_eq!(contact.bodies[2].f.p[0], 21.0);
+        contact.resolve_contact(&[(1, p, 1.0), (1, p, -1.0)], [1.0, 0.0, 0.0], &mut gradients);
+        assert_eq!(contact.bodies[1].f.p[0], 11.0);
     }
 
     /// A two-link chain let go horizontally: `a` is pinned at its own origin

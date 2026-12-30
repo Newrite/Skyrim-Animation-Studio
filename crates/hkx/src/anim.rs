@@ -154,6 +154,38 @@ impl Animation {
         out
     }
 
+    /// Oversized authoring rigs often insert helper tracks before COM.
+    /// Index-prefix sampling then sends helpers to the pelvis or spine.
+    /// Only accept a name map with a humanoid root, pelvis and head.
+    pub fn extended_map(&self, skel: &Skeleton) -> Option<Vec<(usize, usize)>> {
+        if self.tracks <= skel.bones.len() {
+            return None;
+        }
+        if self.track_names.iter().all(String::is_empty) {
+            // Some authoring rigs append helpers to Skyrim's character tracks
+            // and omit all track labels. Verify the actual bone offsets first.
+            let pose = self.sample(0.);
+            let end = skel.bone("Camera Control")? + 1;
+            if end != 99 || !fits_character_prefix(skel, &pose, &self.track_to_bone) {
+                return None;
+            }
+            return Some((0..end).map(|i| (i, i)).collect());
+        }
+        let mut used = vec![false; skel.bones.len()];
+        let mut map = Vec::new();
+        for (t, name) in self.track_names.iter().take(self.tracks).enumerate() {
+            if let Some(b) = skel.bone(name).or_else(|| name.strip_prefix("x_").and_then(|n| skel.bone(n))) {
+                if !used[b] {
+                    used[b] = true;
+                    map.push((t, b));
+                }
+            }
+        }
+        let ok = ["NPC Root [Root]", "NPC Pelvis [Pelv]", "NPC Head [Head]"].iter()
+            .all(|n| skel.bone(n).is_some_and(|b| used[b]));
+        ok.then_some(map)
+    }
+
     pub fn bone_of_track(&self, track: usize) -> usize {
         self.track_to_bone.get(track).map(|&b| b as usize).unwrap_or(track)
     }
@@ -627,6 +659,25 @@ pub fn compose(parent: &Xform, child: &Xform) -> Xform {
     }
 }
 
+const CHARACTER_ANCHORS: [&str; 13] = [
+    "NPC L Thigh [LThg]", "NPC R Thigh [RThg]", "NPC L Calf [LClf]", "NPC R Calf [RClf]",
+    "NPC L Foot [Lft ]", "NPC R Foot [Rft ]", "NPC Spine [Spn0]", "NPC Neck [Neck]",
+    "NPC Head [Head]", "NPC R Forearm [RLar]", "NPC L Forearm [LLar]",
+    "NPC L Hand [LHnd]", "NPC R Hand [RHnd]",
+];
+
+fn fits_character_prefix(skel: &Skeleton, pose: &[Xform], binding: &[i16]) -> bool {
+    if binding.iter().take(99).enumerate().any(|(i,&b)| b != i as i16) {
+        return false;
+    }
+    CHARACTER_ANCHORS.iter().all(|name| {
+        let Some(i) = skel.bone(name).filter(|i| *i < 99) else { return false };
+        let (Some(a), Some(b)) = (pose.get(i), skel.reference.get(i)) else { return false };
+        let distance_sq: f32 = (0..3).map(|k| (a.t[k] - b.t[k]).powi(2)).sum();
+        distance_sq < 9.0
+    })
+}
+
 /// Local pose of every skeleton bone at `time`: the clip's tracks over the
 /// reference pose. A paired clip poses its first actor (see `local_pose_actor`).
 pub fn local_pose(skel: &Skeleton, anim: &Animation, time: f32) -> Vec<Xform> {
@@ -634,6 +685,17 @@ pub fn local_pose(skel: &Skeleton, anim: &Animation, time: f32) -> Vec<Xform> {
         return local_pose_actor(skel, anim, time, a);
     }
     let mut pose = skel.reference.clone();
+    if anim.tracks > pose.len() {
+        if let Some(map) = anim.extended_map(skel) {
+            let frame = anim.sample(time);
+            for (track, bone) in map {
+                if let Some(x) = frame.get(track) {
+                    pose[bone] = *x;
+                }
+            }
+        }
+        return pose;
+    }
     for (track, x) in anim.sample(time).into_iter().enumerate() {
         let b = anim.bone_of_track(track);
         if b < pose.len() {
@@ -717,5 +779,44 @@ mod tests {
         assert!((bspline(3, &knots, &pts, 0.0)[0] - 1.0).abs() < 1e-5);
         assert!((bspline(3, &knots, &pts, 30.0)[0] - 4.0).abs() < 1e-5);
         assert!((bspline(3, &knots, &pts, 15.0)[0] - 2.5).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    #[test]
+    fn unnamed_extra_tracks_require_matching_character_geometry() {
+        let mut bones = vec![String::new(); 99];
+        for (i, name) in CHARACTER_ANCHORS.iter().enumerate() {
+            bones[i] = name.to_string();
+        }
+        bones[98] = "Camera Control".into();
+        let mut skel = Skeleton {
+            name: String::new(), bones, parents: vec![-1; 99],
+            reference: vec![Xform::default(); 99],
+        };
+        let mut clip = Animation {
+            duration: 1., tracks: 156, track_to_bone: vec![], track_names: vec![],
+            data: Data::Interleaved { frames: 1, transforms: vec![Xform::default(); 156] },
+        };
+        assert_eq!(clip.extended_map(&skel).unwrap().len(), 99);
+        clip.track_to_bone = vec![1, 0];
+        assert!(clip.extended_map(&skel).is_none());
+        clip.track_to_bone.clear();
+        skel.reference[8].t[2] += 12.;
+        assert!(clip.extended_map(&skel).is_none());
+    }
+
+    #[test]
+    fn inserted_helper_is_not_a_pelvis() {
+        let skel=Skeleton{name:String::new(),bones:["NPC Root [Root]","NPC Pelvis [Pelv]","NPC Head [Head]"].map(String::from).to_vec(),
+            parents:vec![-1,0,1],reference:vec![Xform::default();3]};
+        let mut anim=Animation{duration:1.,tracks:4,track_to_bone:vec![],
+            track_names:["NPC Root [Root]","Helper","NPC Pelvis [Pelv]","NPC Head [Head]"].map(String::from).to_vec(),
+            data:Data::Interleaved{frames:1,transforms:(0..4).map(|i|Xform{t:[i as f32;3],..Default::default()}).collect()}};
+        assert_eq!(local_pose(&skel,&anim,0.)[1].t,[2.;3]);
+        anim.track_names.clear();
+        assert_eq!(local_pose(&skel,&anim,0.),skel.reference);
     }
 }
