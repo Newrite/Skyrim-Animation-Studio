@@ -162,6 +162,7 @@ impl Outfit {
             pieces.push(Piece {
                 label: path.clone(),
                 path,
+                texture_sets: Vec::new(),
                 attach: None,
                 hide_shapes: Vec::new(),
                 scabbard: None,

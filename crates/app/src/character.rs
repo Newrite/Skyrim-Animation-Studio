@@ -67,6 +67,8 @@ pub struct SkinMesh {
 pub struct Piece {
     pub label: String,
     pub path: String,
+    /// Only a selected ARMA can supply an alternate texture by shape index.
+    pub texture_sets: Vec<sds_records::npc::ArmorTextureSet>,
     /// Rigid NIFs (weapons) hang from this node.
     pub attach: Option<String>,
     /// Shapes whose name contains one of these are not drawn (hair under a helmet).
@@ -208,6 +210,7 @@ impl Character {
                 pieces.push(Piece {
                     label: part.into(),
                     path: format!("meshes/actors/character/character assets/{part}.nif"),
+                    texture_sets: Vec::new(),
                     attach: None,
                     hide_shapes: Vec::new(),
                     scabbard: None,
@@ -259,6 +262,19 @@ impl Character {
                 Err(e) => notes.push(format!("{nif}: {e}")),
             }
         }
+        let catalog = pieces
+            .iter()
+            .any(|piece| !piece.texture_sets.is_empty())
+            .then(|| {
+                // Studio's loose roots run from lowest to highest priority.
+                let folders: Vec<_> = vfs
+                    .roots
+                    .iter()
+                    .rev()
+                    .map(|root| root.path.clone())
+                    .collect();
+                aether_render::pbr_sets::Catalog::load(&folders, &mut notes)
+            });
         for piece in pieces {
             let index = c.pieces.len();
             let file = load_nif(vfs, &piece.path);
@@ -272,8 +288,14 @@ impl Character {
                     }
                 }
             }
-            match file.map(|f| meshes_from_nif(&f)).map(|s| blend_weight(vfs, &piece.path, s, weight)) {
-                Ok(scene) => {
+            match file
+                .map(|f| meshes_from_nif(&f))
+                .map(|s| blend_weight(vfs, &piece.path, s, weight))
+            {
+                Ok(mut scene) => {
+                    if let Some(catalog) = &catalog {
+                        apply_armor_textures(&mut scene, &piece.texture_sets, catalog);
+                    }
                     let n = c.meshes.len();
                     c.add_piece(index, &scene, &piece);
                     if c.meshes.len() == n {
@@ -680,9 +702,8 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
         let c: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
         (c.len() == 3).then(|| [c[0], c[1], c[2]])
     };
-    let curve = |b: f32, t: f32| (b * b + 2.0 * t * b * (1.0 - b)).clamp(0.0, 1.0);
+    use aether_core::face_tint::tint_channel;
     let ops: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
-    aether_core::face_tint::bake(&ops, &mut pixels.image, &read);
     let rgba = &mut pixels.image.rgba;
     let face = ops.iter().find(|(k, _)| *k == "face").and_then(|(_, v)| read(v));
     for (k, v) in &ops {
@@ -697,8 +718,7 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
                         let ti = ((ty * tw + tx) * 4) as usize;
                         let i = ((y * w + x) * 4) as usize;
                         for c in 0..3 {
-                            let b = rgba[i + c] as f32 / 255.0;
-                            rgba[i + c] = (curve(b, tint[ti + c] as f32 / 255.0) * 255.0 + 0.5) as u8;
+                            rgba[i + c] = tint_channel(rgba[i + c], tint[ti + c] as f32 / 255.0, c);
                         }
                     }
                 }
@@ -707,7 +727,7 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
                 let Some(t) = parse(v) else { continue };
                 for px in rgba.chunks_exact_mut(4) {
                     for c in 0..3 {
-                        px[c] = (curve(px[c] as f32 / 255.0, t[c]) * 255.0 + 0.5) as u8;
+                        px[c] = tint_channel(px[c], t[c], c);
                     }
                 }
             }
@@ -722,14 +742,39 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
             _ => {}
         }
     }
+    // RaceMenu overlays use their own material. Composite them after the
+    // underlying skin curve, including on bodies with #skin and #overlay.
+    aether_core::face_tint::bake(&ops, &mut pixels.image, &read);
     if let Some(dir) = std::env::var_os("SDS_TEX_DUMP") {
-        let name: String = key.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let rgba = &pixels.image.rgba;
+        let name: String = key
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
         let name = &name[name.len().saturating_sub(120)..];
         if let Some(png) = aether_core::png::encode_rgba(w, h, rgba) {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png);
         }
     }
     Some(pixels)
+}
+
+/// Apply only the texture sets selected by this NPC's armor add-on.
+fn apply_armor_textures(
+    scene: &mut MeshScene,
+    sets: &[sds_records::npc::ArmorTextureSet],
+    catalog: &aether_render::pbr_sets::Catalog,
+) {
+    // The alternate index addresses the complete model, before hidden
+    // shapes are removed and before skinned and rigid parts are split.
+    for alt in sets {
+        let Some(mesh) = scene.meshes.get_mut(alt.index) else {
+            continue;
+        };
+        if alt.name.is_empty() || mesh.name.eq_ignore_ascii_case(&alt.name) {
+            catalog.apply_alternate(mesh, &alt.set.editor_id, &alt.set.slots);
+        }
+    }
 }
 
 /// The game's weight morph: a `_0.nif`/`_1.nif` pair lerped by NPC weight

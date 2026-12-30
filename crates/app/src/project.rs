@@ -57,6 +57,10 @@ pub struct Project {
     pub outfit: Option<crate::outfit::Outfit>,
     pub studio: Option<(bool, f32, f32, f32, f32, u32)>,
     pub lamp: Option<[f32; 8]>,
+    #[serde(default)]
+    pub optics: Option<(f32, f32, f32, bool, bool, bool)>,
+    pub supersample: bool,
+    pub auto_exposure: Option<bool>,
     pub mo2_dir: String,
     pub profile: String,
     pub source: Option<Source>,
@@ -87,30 +91,66 @@ pub fn capture(app: &StudioApp) -> Project {
     let s = &app.scene;
     Project {
         version: 1,
-        stage: app.room.as_ref().map(|r|r.path.clone()),
+        stage: app.room.as_ref().map(|r| r.path.clone()),
         stage_lighting: Some(s.use_stage_lighting),
         vertical_fov: Some(app.camera.fov),
-        strain:s.strain,
+        strain: s.strain,
         outfit: app.outfit.clone(),
         lamp: Some(s.studio.lamp()),
-        studio: Some((s.studio.follow,s.studio.azimuth,s.studio.elevation,s.studio.key,s.studio.fill,s.studio.channel)),
+        supersample: s.studio.supersample,
+        auto_exposure: Some(s.studio.auto_exposure),
+        optics: Some((
+            s.studio.ev,
+            s.studio.occlusion,
+            s.studio.contacts,
+            s.studio.fog,
+            s.studio.image_space,
+            s.studio.vanilla_grade,
+        )),
+        studio: Some((
+            s.studio.follow,
+            s.studio.azimuth,
+            s.studio.elevation,
+            s.studio.key,
+            s.studio.fill,
+            s.studio.channel,
+        )),
         mo2_dir: app.settings.mo2_dir.clone(),
         profile: app.settings.profile.clone(),
         source: app.doc.as_ref().map(|d| match &d.source {
             ClipSource::Vfs(p) => Source::Vfs(p.clone()),
             ClipSource::Disk(p) => Source::Disk(p.display().to_string()),
         }),
-        annos: app.doc.as_ref().map(|d| d.annos.iter().map(|a| (a.time, a.text.clone(), a.track)).collect()),
+        annos: app.doc.as_ref().map(|d| {
+            d.annos
+                .iter()
+                .map(|a| (a.time, a.text.clone(), a.track))
+                .collect()
+        }),
         time: app.play.time,
         speed: app.play.speed,
         looping: app.play.looping,
         selected: app.selected,
         npc: match (&app.npc, &app.loaded) {
-            (Some(n), Some(l)) => Some(format!("{}|0x{:06X}", l.db.plugin_name(n.look.key), n.look.key.id)),
+            (Some(n), Some(l)) => Some(format!(
+                "{}|0x{:06X}",
+                l.db.plugin_name(n.look.key),
+                n.look.key.id
+            )),
             _ => None,
         },
         weapon: app.npc.as_ref().and_then(|n| n.weapon),
-        hidden_pieces: app.character.as_ref().map(|c| c.pieces.iter().filter(|p| !p.visible).map(|p| p.label.clone()).collect()).unwrap_or_default(),
+        hidden_pieces: app
+            .character
+            .as_ref()
+            .map(|c| {
+                c.pieces
+                    .iter()
+                    .filter(|p| !p.visible)
+                    .map(|p| p.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
         scene: SceneState {
             root_motion: s.root_motion,
             show_path: s.show_path,
@@ -134,7 +174,14 @@ pub fn capture(app: &StudioApp) -> Project {
             compare_raw: s.compare_raw,
             show_scar: s.show_scar,
         },
-        camera: [app.camera.yaw, app.camera.pitch, app.camera.dist, app.camera.target[0], app.camera.target[1], app.camera.target[2]],
+        camera: [
+            app.camera.yaw,
+            app.camera.pitch,
+            app.camera.dist,
+            app.camera.target[0],
+            app.camera.target[1],
+            app.camera.target[2],
+        ],
         px_per_sec: app.timeline.px_per_sec,
         offset: app.timeline.offset,
         oar_external: app.oar_external.iter().map(|m| m.folder.clone()).collect(),
@@ -166,8 +213,17 @@ pub fn autosave_path() -> PathBuf {
 /// Put a project into the studio. Needs the load order for vfs clips and
 /// NPCs; callers hold the project back until it has loaded.
 pub fn apply(app: &mut StudioApp, p: &Project) {
-    if !p.mo2_dir.is_empty() && (p.mo2_dir != app.settings.mo2_dir || p.profile != app.settings.profile) {
-        app.log(sds_i18n::tf!("Проект сделан на сборке «{}» / «{}», сейчас «{}» / «{}»", "The project was made on build «{}» / «{}», now «{}» / «{}»", p.mo2_dir, p.profile, app.settings.mo2_dir, app.settings.profile));
+    if !p.mo2_dir.is_empty()
+        && (p.mo2_dir != app.settings.mo2_dir || p.profile != app.settings.profile)
+    {
+        app.log(sds_i18n::tf!(
+            "Проект сделан на сборке «{}» / «{}», сейчас «{}» / «{}»",
+            "The project was made on build «{}» / «{}», now «{}» / «{}»",
+            p.mo2_dir,
+            p.profile,
+            app.settings.mo2_dir,
+            app.settings.profile
+        ));
     }
     // External OAR folders first, so the clip's submod resolves.
     for f in &p.oar_external {
@@ -182,14 +238,20 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     if let (Some(label), Some(l)) = (&p.npc, &app.loaded) {
         let db = l.db.clone();
         let key = label.split_once('|').and_then(|(plugin, id)| {
-            let module = db.plugins.iter().position(|x| x.name.eq_ignore_ascii_case(plugin))? as u16;
+            let module = db
+                .plugins
+                .iter()
+                .position(|x| x.name.eq_ignore_ascii_case(plugin))? as u16;
             let id = u32::from_str_radix(id.trim_start_matches("0x"), 16).ok()?;
             Some(sds_records::FormKey { module, id })
         });
         match key {
             Some(k) if db.get(k).is_some() => {
                 app.set_npc(k);
-                let wanted = app.npc.as_ref().map(|n| p.weapon.filter(|w| *w < n.look.weapons.len()));
+                let wanted = app
+                    .npc
+                    .as_ref()
+                    .map(|n| p.weapon.filter(|w| *w < n.look.weapons.len()));
                 if let (Some(w), Some(n)) = (wanted, &mut app.npc) {
                     if n.weapon != w {
                         n.weapon = w;
@@ -197,7 +259,10 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
                     }
                 }
             }
-            _ => app.log(sds_i18n::tf!("NPC {label} из проекта не найден в сборке", "NPC {label} from the project not found in the build")),
+            _ => app.log(sds_i18n::tf!(
+                "NPC {label} из проекта не найден в сборке",
+                "NPC {label} from the project not found in the build"
+            )),
         }
     }
     match &p.source {
@@ -205,14 +270,25 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
         Some(Source::Disk(path)) => app.open_disk_file(PathBuf::from(path)),
         None => {}
     }
-    app.room=None;
-    if let Some(path)=&p.stage { app.load_room(path); }
+    app.room = None;
+    if let Some(path) = &p.stage {
+        app.load_room(path);
+    }
     app.scene.strain = p.strain;
     app.scene.use_stage_lighting = p.stage_lighting.unwrap_or(true);
-    app.camera.fov = p.vertical_fov.unwrap_or(45.).clamp(15.,100.);
-    if let Some(outfit) = &p.outfit { app.apply_outfit(outfit.clone()); }
+    app.camera.fov = p.vertical_fov.unwrap_or(45.).clamp(15., 100.);
+    if let Some(outfit) = &p.outfit {
+        app.apply_outfit(outfit.clone());
+    }
     if let (Some(doc), Some(list)) = (&mut app.doc, &p.annos) {
-        let annos: Vec<Anno> = list.iter().map(|(t, s, tr)| Anno { time: *t, text: s.clone(), track: *tr }).collect();
+        let annos: Vec<Anno> = list
+            .iter()
+            .map(|(t, s, tr)| Anno {
+                time: *t,
+                text: s.clone(),
+                track: *tr,
+            })
+            .collect();
         if annos != doc.annos {
             // One undo step back to the file's own annotations.
             doc.edit(None, |a| *a = annos);
@@ -225,12 +301,30 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     }
     let s = &p.scene;
     let sc = &mut app.scene;
-    if let Some((follow,azimuth,elevation,key,fill,channel)) = p.studio {
-        sc.studio = aether_core::preview::Studio { follow, azimuth, elevation, key, fill, channel: channel.min(7), ..Default::default() };
-        if let Some([x,y,z,radius,r,g,b,power]) = p.lamp {
-            sc.studio.point = [x,y,z];
+    if let Some((follow, azimuth, elevation, key, fill, channel)) = p.studio {
+        sc.studio = aether_core::preview::Studio {
+            follow,
+            azimuth,
+            elevation,
+            key,
+            fill,
+            channel: channel.min(7),
+            ..Default::default()
+        };
+        sc.studio.supersample = p.supersample;
+        sc.studio.auto_exposure = p.auto_exposure.unwrap_or_default();
+        if let Some((ev, ao, contacts, fog, grading, vanilla)) = p.optics {
+            sc.studio.ev = ev;
+            sc.studio.occlusion = ao;
+            sc.studio.contacts = contacts;
+            sc.studio.fog = fog;
+            sc.studio.image_space = grading;
+            sc.studio.vanilla_grade = vanilla;
+        }
+        if let Some([x, y, z, radius, r, g, b, power]) = p.lamp {
+            sc.studio.point = [x, y, z];
             sc.studio.radius = radius;
-            sc.studio.color = [r,g,b];
+            sc.studio.color = [r, g, b];
             sc.studio.power = power;
         }
     }
@@ -238,7 +332,11 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     sc.show_path = s.show_path;
     sc.show_grid = s.show_grid;
     sc.sdscombat = s.sdscombat;
-    sc.hidden = sds_anno::Category::ALL.iter().copied().filter(|c| s.hidden.contains(&category_name(*c))).collect();
+    sc.hidden = sds_anno::Category::ALL
+        .iter()
+        .copied()
+        .filter(|c| s.hidden.contains(&category_name(*c)))
+        .collect();
     sc.view3d = s.view3d;
     sc.show_body = s.show_body;
     sc.show_skeleton = s.show_skeleton;
@@ -266,7 +364,9 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     app.play.speed = if p.speed > 0.0 { p.speed } else { 1.0 };
     app.play.looping = p.looping;
     app.play.playing = false;
-    app.selected = p.selected.filter(|i| app.doc.as_ref().is_some_and(|d| *i < d.annos.len()));
+    app.selected = p
+        .selected
+        .filter(|i| app.doc.as_ref().is_some_and(|d| *i < d.annos.len()));
     if p.px_per_sec > 0.0 {
         app.timeline.px_per_sec = p.px_per_sec;
         app.timeline.offset = p.offset;
@@ -285,18 +385,27 @@ mod tests {
     fn round_trip_file() {
         let p = Project {
             version: 1,
-            outfit: Some(crate::outfit::Outfit { paths: "meshes/armor/boots.nif".into(), ..Default::default() }),
+            outfit: Some(crate::outfit::Outfit {
+                paths: "meshes/armor/boots.nif".into(),
+                ..Default::default()
+            }),
             studio: Some((false, 20., 60., 1., 0.5, 6)),
             vertical_fov: Some(63.),
             stage_lighting: Some(false),
+            supersample: true,
+            auto_exposure: Some(false),
+            optics: Some((-1.5, 0.6, 0.4, false, true, true)),
             lamp: Some([10., 20., 30., 100., 1., 0.5, 0.2, 2.]),
-            source: Some(Source::Vfs("meshes/actors/character/animations/1hm_idle.hkx".into())),
+            source: Some(Source::Vfs(
+                "meshes/actors/character/animations/1hm_idle.hkx".into(),
+            )),
             annos: Some(vec![(0.5, "HitFrame".into(), 0)]),
             npc: Some("Rebalance.esp|0x45243C".into()),
             time: 1.25,
             ..Default::default()
         };
-        let path = std::env::temp_dir().join(format!("sds_proj_test_{}.sdsproj", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("sds_proj_test_{}.sdsproj", std::process::id()));
         write(&p, &path).unwrap();
         let back = read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -305,6 +414,9 @@ mod tests {
         assert_eq!(back.studio, p.studio);
         assert_eq!(back.vertical_fov, p.vertical_fov);
         assert_eq!(back.lamp, p.lamp);
+        assert_eq!(back.optics, p.optics);
+        assert_eq!(back.auto_exposure, p.auto_exposure);
+        assert!(back.supersample);
         assert_eq!(back.stage_lighting, p.stage_lighting);
         assert_eq!(back.annos.unwrap()[0].1, "HitFrame");
         assert!(matches!(back.source, Some(Source::Vfs(_))));

@@ -55,6 +55,24 @@ fn main() -> eframe::Result {
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let open_on_start = args.get(1).map(std::path::PathBuf::from).filter(|p| p.is_file());
     let shot = arg("--screenshot").map(|p| app::Shot {
+        variants: arg("--light-series")
+            .map(|file| {
+                let data = std::fs::read_to_string(&file).expect("Cannot read --light-series");
+                let options: Vec<String> =
+                    serde_json::from_str(data.trim_start_matches('\u{feff}'))
+                        .expect("Expected JSON array of lighting options");
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, line)| {
+                        let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+                        let path = std::path::Path::new(&p)
+                            .with_extension(format!("light-{:02}.png", i + 1));
+                        (path, aether_core::preview::Studio::from_args(&args))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         path: p.into(),
         open: arg("--open"),
         time: arg("--time").and_then(|t| t.parse().ok()),

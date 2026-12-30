@@ -144,6 +144,7 @@ impl Player {
             pieces.push(Piece {
                 label: r.edid(),
                 path: model,
+                texture_sets: Vec::new(),
                 attach: None,
                 hide_shapes: vec![],
                 scabbard: None,

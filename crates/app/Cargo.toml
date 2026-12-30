@@ -16,6 +16,7 @@ sds-hkx = { path = "../hkx" }
 sds-anno = { path = "../anno" }
 sds-records = { path = "../records" }
 aether-core.workspace = true
+aether-render.workspace = true
 aether-nif.workspace = true
 
 eframe = "0.34"

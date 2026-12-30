@@ -140,14 +140,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aether"
+version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+dependencies = [
+ "aether-core",
+ "eframe",
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aether-codecs"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=3a65a05bc96c6eb176cf25ab494b99890cb1b94f#3a65a05bc96c6eb176cf25ab494b99890cb1b94f"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
 
 [[package]]
 name = "aether-core"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=3a65a05bc96c6eb176cf25ab494b99890cb1b94f#3a65a05bc96c6eb176cf25ab494b99890cb1b94f"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
 dependencies = [
  "aether-codecs",
  "aether-nif",
@@ -156,7 +168,7 @@ dependencies = [
 [[package]]
 name = "aether-esp"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=3a65a05bc96c6eb176cf25ab494b99890cb1b94f#3a65a05bc96c6eb176cf25ab494b99890cb1b94f"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
 dependencies = [
  "aether-codecs",
 ]
@@ -164,12 +176,12 @@ dependencies = [
 [[package]]
 name = "aether-nif"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=3a65a05bc96c6eb176cf25ab494b99890cb1b94f#3a65a05bc96c6eb176cf25ab494b99890cb1b94f"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
 
 [[package]]
 name = "aether-world"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=3a65a05bc96c6eb176cf25ab494b99890cb1b94f#3a65a05bc96c6eb176cf25ab494b99890cb1b94f"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
 dependencies = [
  "aether-core",
  "aether-esp",
@@ -3041,6 +3053,7 @@ dependencies = [
 name = "sds-anim-studio"
 version = "0.2.0"
 dependencies = [
+ "aether",
  "aether-core",
  "aether-nif",
  "eframe",
@@ -3113,6 +3126,7 @@ name = "sds-records"
 version = "0.2.0"
 dependencies = [
  "aether-codecs",
+ "aether-esp",
  "sds-i18n",
  "sds-vfs",
 ]

@@ -13,11 +13,12 @@ license = "GPL-3.0"
 authors = ["CultCCC"]
 
 [workspace.dependencies]
-aether-codecs = { git = "https://github.com/Newrite/AetherRust.git", rev = "3a65a05bc96c6eb176cf25ab494b99890cb1b94f" }
-aether-core = { git = "https://github.com/Newrite/AetherRust.git", rev = "3a65a05bc96c6eb176cf25ab494b99890cb1b94f" }
-aether-esp = { git = "https://github.com/Newrite/AetherRust.git", rev = "3a65a05bc96c6eb176cf25ab494b99890cb1b94f" }
-aether-nif = { git = "https://github.com/Newrite/AetherRust.git", rev = "3a65a05bc96c6eb176cf25ab494b99890cb1b94f" }
-aether-world = { git = "https://github.com/Newrite/AetherRust.git", rev = "3a65a05bc96c6eb176cf25ab494b99890cb1b94f" }
+aether-codecs = { git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
+aether-core = { git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
+aether-render = { package = "aether", default-features = false, git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
+aether-esp = { git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
+aether-nif = { git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
+aether-world = { git = "https://github.com/Newrite/AetherRust.git", rev = "f06705e6965fc0358630fde8bb7034ae35a821f2" }
 
 # Same profiles as Aether: egui/wgpu are slow at opt-level 0.
 [profile.dev]

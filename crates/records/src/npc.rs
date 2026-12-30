@@ -33,6 +33,15 @@ pub struct Part {
     pub shield: bool,
     /// The ARMA it comes from (footstep set, …).
     pub arma: Option<FormKey>,
+    /// Alternate textures for the model actually selected by the race/sex picker.
+    pub texture_sets: Vec<ArmorTextureSet>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArmorTextureSet {
+    pub index: usize,
+    pub name: String,
+    pub set: aether_esp::world::TextureSet,
 }
 
 #[derive(Debug, Clone)]
@@ -364,7 +373,8 @@ impl Db {
                     continue;
                 }
                 let (first, second) = if female { (b"MOD3", b"MOD2") } else { (b"MOD2", b"MOD3") };
-                let model = arma.first(first).or_else(|| arma.first(second)).map(zstr).unwrap_or_default();
+                let selected = if arma.first(first).is_some() {first} else {second};
+                let model = arma.first(selected).map(zstr).unwrap_or_default();
                 if model.is_empty() {
                     continue;
                 }
@@ -375,6 +385,7 @@ impl Db {
                     model: meshes_path(&model),
                     shield: aslots & SLOT_SHIELD != 0,
                     arma: Some(ak),
+                    texture_sets: self.armor_texture_sets(arma, selected),
                 });
                 // One ARMA per race and armor, as the game picks.
                 break;
@@ -488,6 +499,89 @@ impl Db {
             combat_style,
             notes,
         })
+    }
+}
+
+impl Db {
+    /// The TXST link is local to the winning ARMA's plugin. Follow it to
+    /// the current record winner before decoding the eight shader slots.
+    fn armor_texture_sets(&self, arma: &Rec, model: &[u8; 4]) -> Vec<ArmorTextureSet> {
+        let Ok(links) = aether_esp::world::alternate_textures(&arma.sig, &arma.data, model) else {
+            return Vec::new();
+        };
+        links
+            .into_iter()
+            .filter_map(|link| {
+                let key = self.link(arma, link.texture_set.0)?;
+                let txst = self.rec_sig(key, b"TXST")?;
+                Some(ArmorTextureSet {
+                    index: link.index,
+                    name: link.name,
+                    set: aether_esp::world::TextureSet::decode(&txst.data).ok()?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod armor_texture_tests {
+    use super::*;
+
+    fn sub(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+        let mut data = tag.to_vec();
+        data.extend((bytes.len() as u16).to_le_bytes());
+        data.extend(bytes);
+        data
+    }
+
+    #[test]
+    fn female_model_links_through_the_winning_arma_plugin() {
+        let mut db = Db::default();
+        for name in ["Base.esm", "Textures.esp", "Override.esp"] {
+            db.plugins.push(crate::Plugin {
+                name: name.into(),
+                masters: Vec::new(),
+                master_idx: Vec::new(),
+                localized: false,
+            });
+        }
+        db.plugins[2].master_idx = vec![0, 1];
+        let mut data = sub(b"EDID", b"Gold\0");
+        data.extend(sub(b"TX02", b"pbr\\gold_rmaos.dds\0"));
+        db.records.insert(
+            FormKey { module: 1, id: 4 },
+            Rec {
+                sig: *b"TXST",
+                flags: 0,
+                plugin: 1,
+                raw_form: 0x01000004,
+                data,
+            },
+        );
+        // The male model has no alternate. The female model uses the
+        // second master, even though its ARMA originated in the first.
+        let mut data = sub(b"MO2S", &0u32.to_le_bytes());
+        let mut alt = 1u32.to_le_bytes().to_vec();
+        alt.extend(4u32.to_le_bytes());
+        alt.extend(b"Trim");
+        alt.extend(0x01000004u32.to_le_bytes());
+        alt.extend(2u32.to_le_bytes());
+        data.extend(sub(b"MO3S", &alt));
+        let arma = Rec {
+            sig: *b"ARMA",
+            flags: 0,
+            plugin: 2,
+            raw_form: 0x806,
+            data,
+        };
+        assert!(db.armor_texture_sets(&arma, b"MOD2").is_empty());
+        let sets = db.armor_texture_sets(&arma, b"MOD3");
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].index, 2);
+        assert_eq!(sets[0].name, "Trim");
+        assert_eq!(sets[0].set.editor_id, "Gold");
+        assert_eq!(sets[0].set.slots[5], "pbr\\gold_rmaos.dds");
     }
 }
 

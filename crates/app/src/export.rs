@@ -206,7 +206,7 @@ fn render_at(app: &mut StudioApp, segs: &mut [Animation], view: &View, at: At, s
         }
     }
     let meshes: Vec<DrawMesh> = skinned.iter().map(|s| s.draw()).collect();
-    let frame = Frame { room:app.room.as_ref().filter(|_|app.scene.use_stage_lighting).and_then(|r|r.lighting.as_ref()), eye: view.eye, studio: app.scene.studio, view_proj: view.view_proj, light: view.light, meshes, lines: Vec::new(), overlay: Vec::new(), fx: Vec::new(), shells: Vec::new(), clear: [0.0; 3], clear_alpha: 0.0, ambient: opts.ambient };
+    let frame = Frame { focus_distance:app.camera.dist, vfs:app.loaded.as_ref().map(|l|&*l.vfs), room:app.room.as_ref().filter(|_|app.scene.use_stage_lighting).and_then(|r|r.lighting.as_ref()), eye: view.eye, studio: app.scene.studio, view_proj: view.view_proj, light: view.light, meshes, lines: Vec::new(), overlay: Vec::new(), fx: Vec::new(), shells: Vec::new(), clear: [0.0; 3], clear_alpha: 0.0, ambient: opts.ambient };
     let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
     let mut load = |path: &str| -> Option<aether_core::preview::Pixels> {
         let img = crate::character::load_texture(vfs.as_ref()?, path);

@@ -236,6 +236,7 @@ pub struct NpcChoice {
 /// for the load order, open, render a few frames, save the window, quit.
 pub struct Shot {
     pub path: PathBuf,
+    pub variants: std::collections::VecDeque<(PathBuf, aether_core::preview::Studio)>,
     pub open: Option<String>,
     pub time: Option<f32>,
     pub select: Option<usize>,
@@ -1038,6 +1039,12 @@ impl StudioApp {
             let _ = std::fs::write(&shot.path, png);
             eprintln!("SCREENSHOT {w}x{h} -> {}", shot.path.display());
         }
+        if let Some((path, rig)) = shot.variants.pop_front() {
+            shot.frames = 3;
+            shot.path = path;
+            self.scene.studio = rig;
+            return;
+        }
         for l in &self.log {
             eprintln!("LOG {l}");
         }
@@ -1352,7 +1359,15 @@ pub(crate) fn npc_pieces(vfs: &sds_vfs::Vfs, choice: &NpcChoice, preview_slots: 
     let mut pieces: Vec<Piece> = look
         .parts
         .iter()
-        .map(|p| Piece { label: p.source.clone(), path: p.model.clone(), attach: None, hide_shapes: Vec::new(), scabbard: None, visible: true })
+        .map(|p| Piece {
+            label: p.source.clone(),
+            path: p.model.clone(),
+            texture_sets: p.texture_sets.clone(),
+            attach: None,
+            hide_shapes: Vec::new(),
+            scabbard: None,
+            visible: true,
+        })
         .collect();
     let mut notes = look.notes.clone();
     // Creatures' default looks carry no head of their own (it is in the skin).
@@ -1365,6 +1380,7 @@ pub(crate) fn npc_pieces(vfs: &sds_vfs::Vfs, choice: &NpcChoice, preview_slots: 
         pieces.push(Piece {
             label: if face.is_some() { "FaceGen".into() } else { sds_i18n::t!("голова расы", "race head").into() },
             path: face.unwrap_or_else(|| look.head_fallback.clone()),
+            texture_sets: Vec::new(),
             attach: None,
             hide_shapes: if used & SLOT_HAIR != 0 { vec!["hair".into()] } else { Vec::new() },
             scabbard: None,
@@ -1377,10 +1393,30 @@ pub(crate) fn npc_pieces(vfs: &sds_vfs::Vfs, choice: &NpcChoice, preview_slots: 
     for (w, left) in hands.iter().filter_map(|(i, left)| i.and_then(|i| look.weapons.get(i)).map(|w| (w, *left))) {
         let side = if left { sds_i18n::t!(", левая рука", ", left hand") } else { "" };
         let hand = if left { "SHIELD" } else { w.hand_node() };
-        pieces.push(Piece { label: format!("{} ({}{side})", w.edid, w.type_name()), path: w.model.clone(), attach: Some(hand.into()), hide_shapes: Vec::new(), scabbard: Some(false), visible: true });
+        pieces.push(Piece {
+            label: format!("{} ({}{side})", w.edid, w.type_name()),
+            path: w.model.clone(),
+            texture_sets: Vec::new(),
+            attach: Some(hand.into()),
+            hide_shapes: Vec::new(),
+            scabbard: Some(false),
+            visible: true,
+        });
         if let Some(sheath) = w.sheath_node() {
-            let node = if left { format!("{sheath}Left") } else { sheath.to_string() };
-            pieces.push(Piece { label: sds_i18n::tf!("ножны: {} ({node})", "scabbard: {} ({node})", w.edid), path: w.model.clone(), attach: Some(node), hide_shapes: Vec::new(), scabbard: Some(true), visible: true });
+            let node = if left {
+                format!("{sheath}Left")
+            } else {
+                sheath.to_string()
+            };
+            pieces.push(Piece {
+                label: sds_i18n::tf!("ножны: {} ({node})", "scabbard: {} ({node})", w.edid),
+                path: w.model.clone(),
+                texture_sets: Vec::new(),
+                attach: Some(node),
+                hide_shapes: Vec::new(),
+                scabbard: Some(true),
+                visible: true,
+            });
         }
     }
     (pieces,notes)

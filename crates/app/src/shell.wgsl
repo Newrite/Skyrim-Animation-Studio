@@ -4,8 +4,11 @@
 
 struct Camera {
     view_proj: mat4x4<f32>,
-    light: vec4<f32>,
-};
+    // Mirror Aether's camera through optics.image_adjust.
+    basis_and_lights: array<vec4<f32>,10>,
+    fog_and_tint: array<vec4<f32>,4>,
+    image_adjust: vec4<f32>,
+}
 @group(0) @binding(0) var<uniform> camera: Camera;
 
 struct Shell {
@@ -62,5 +65,5 @@ fn fs_shell(f: ShellOut) -> @location(0) vec4<f32> {
     let base = select(tex.rgb, pal, shell.misc.x > 0.5);
     let fill = base * shell.fill.rgb * shell.fill.a * tex.a * shell.misc.y;
     let edge = shell.edge.rgb * shell.edge.a * rim;
-    return vec4<f32>(fill + edge, 0.0);
+    return vec4<f32>(hdr_color(fill + edge,camera.image_adjust.w), 0.0);
 }

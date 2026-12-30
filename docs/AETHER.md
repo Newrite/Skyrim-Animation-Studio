@@ -1,8 +1,8 @@
 # Aether dependencies
 
-Studio and the cell importer share five GPL-3.0 crates from
+Studio and the cell importer share six GPL-3.0 crates from
 [Newrite/AetherRust](https://github.com/Newrite/AetherRust). The root
-[`Cargo.toml`](../Cargo.toml) pins the same commit for all five. The Git CLI
+[`Cargo.toml`](../Cargo.toml) pins the same commit for all six. The Git CLI
 must have read access to that private repository on the first build and
 when the pin changes. Use your normal Git credential manager. Run Cargo
 from the Studio root so it reads [the project config](../.cargo/config.toml).
@@ -15,7 +15,7 @@ cargo +1.95.0 build --locked -p sds-anim-studio -p sds-projectile-studio
 cargo +1.95.0 test --locked --workspace
 ```
 
-To update Aether, replace all five `rev` values in the root manifest with
+To update Aether, replace all six `rev` values in the root manifest with
 the same full commit SHA. Run `cargo +1.95.0 build --workspace` to refresh
 `Cargo.lock`, then repeat the locked checks above and [import a cell](SCENE.md).
 Commit both files together. CollisionTool is only required for the
@@ -28,6 +28,7 @@ assume sibling checkouts. Adjust them if needed.
 
 ```toml
 [patch."https://github.com/Newrite/AetherRust.git"]
+aether = { path = "../AetherRust/crates/app" }
 aether-codecs = { path = "../AetherRust/crates/codecs" }
 aether-core = { path = "../AetherRust/crates/core" }
 aether-esp = { path = "../AetherRust/crates/esp" }

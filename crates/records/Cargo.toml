@@ -9,3 +9,4 @@ description = "Load-order record index for dressing NPCs (NPC_, RACE, ARMO, ARMA
 sds-i18n = { path = "../i18n" }
 sds-vfs = { path = "../vfs" }
 aether-codecs.workspace = true
+aether-esp.workspace = true

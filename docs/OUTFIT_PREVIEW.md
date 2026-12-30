@@ -2,18 +2,18 @@
 
 ## Which application owns what
 
-Aether owns the NIF reader, MO2 game source for the world editor, projected
-world materials, DDS interpretation and common material math. Its core crate
-supplies the WGSL surface functions, tint composition, sparse body morphs and
-studio light controls. The five shared Rust dependencies have one
-[revision](AETHER.md). Aether exports room references and resolved lighting.
+The shared [Aether renderer](AETHER.md) creates the scene pipelines, packs
+camera, surface and light data and runs the shadow, material and display
+passes. Aether also resolves world records, NIF materials, DDS data and
+the stage manifest. The same fragment shader receives static and posed
+geometry. All six Aether dependencies use a single revision.
 
-Studio owns actor selection, equipment slots, the player's head assembly,
-animation binding, simulated motion, per-pose skinning, deformation display
-and camera playback. It uses its existing VFS for the actor, clips and stage.
-Both applications must use the same MO2 profile. Studio's room view renders
-local room models and light data. It does not import Aether's entire world
-renderer or the projected snow pass.
+Studio supplies the VFS, actor and head assembly, ARMA selection, pose,
+skinning, deformation colors, stage playback and timeline. It submits
+mesh data to Aether, schedules the passes, draws animation-specific
+effects and puts editor guides over the resolved frame. The skeleton,
+annotations and trails stay in Studio. Keep both editors on the same
+MO2 profile. Re-export a version 2 stage after changing plugin winners.
 
 ## Interactive review
 
@@ -49,6 +49,28 @@ renderer or the projected snow pass.
    → Load Aether stage**. Toggle **Stage lighting** to isolate the material.
    Save a project to retain references to the outfit, room, light rig, clip,
    camera and display state. Reopening requires the same source assets.
+
+## Matching a shot
+
+Shift-click an opaque triangle on the posed character or stage to position
+the point light just in front of it. The log shows the hit, lamp coordinates
+and texture. The pick uses triangle geometry and can hit a cutout's clear
+texels. Use **Light and material → Point light** for the radius, power and
+color. Save the project to preserve the rig. The stage path continues to
+reference the separate JSON file.
+
+Fixed exposure is the default. **Auto exposure** uses the visible scene.
+**Supersample 2x2** helps evaluate hair cards and narrow trim. For repeat
+captures use `--fixed-exposure --exposure 1 --supersample`. The stage's
+lighting, cell fog and image-space transform can be isolated independently.
+To try several rigs, add `--light-series rigs.json` to a screenshot command.
+Use a JSON array of option strings such as
+`["--exposure 0", "--exposure 1 --supersample"]`. Each entry starts from
+default controls. The base shot and its saved project retain their original
+settings. Extra frames use the suffixes `.light-01.png`, `.light-02.png`
+and so on. For a stage probe set `SDS_PROBE=0.5,0.5;0.6,0.3`. Pairs are
+viewport-relative coordinates from the top left. The result appears on
+stderr once the actor and room are loaded.
 
 ## Repeatable checks
 

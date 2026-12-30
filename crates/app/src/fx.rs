@@ -9,7 +9,7 @@ use aether_core::mesh::{BlendMode, MeshScene, RenderMesh, ShaderAnimKind, Transf
 use aether_core::sequence::{sample_bool, SequenceClip, TrackKeys, TrackTarget};
 use aether_core::sim::{systems_from_graph, EmitterShape, MeshEmitterGeometry, Simulation, SystemDesc};
 use sds_vfs::Vfs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct FxMesh {
@@ -41,6 +41,8 @@ pub struct FxAsset {
     pub clips: Vec<SequenceClip>,
     /// Node tree, billboards and free-running node controllers.
     pub scene: MeshScene,
+    /// BSValueNode payload and scene index. Duplicate names are legal.
+    pub attachments: Vec<(u32, usize)>,
     /// Per system: `NiParticleSystem` World Space. Its particles are born
     /// where the emitter is and then stay in the world (a moving projectile
     /// leaves them behind) instead of travelling with the art.
@@ -49,7 +51,17 @@ pub struct FxAsset {
 }
 
 pub fn load_asset(vfs: &Vfs, path: &str) -> FxAsset {
-    let empty = |note: String| FxAsset { meshes: Vec::new(), systems: Vec::new(), needs_target: false, attach_node: None, clips: Vec::new(), scene: MeshScene::default(), world_space: Vec::new(), notes: vec![note] };
+    let empty = |note: String| FxAsset {
+        meshes: Vec::new(),
+        systems: Vec::new(),
+        needs_target: false,
+        attach_node: None,
+        clips: Vec::new(),
+        scene: MeshScene::default(),
+        world_space: Vec::new(),
+        attachments: Vec::new(),
+        notes: vec![note],
+    };
     let bytes = match vfs.read(path) {
         Ok(b) => b,
         Err(e) => return empty(format!("{path}: {e}")),
@@ -58,6 +70,40 @@ pub fn load_asset(vfs: &Vfs, path: &str) -> FxAsset {
         Ok(n) => n,
         Err(e) => return empty(format!("{path}: {e:?}")),
     };
+    parse_asset(&nif, path, false)
+}
+
+/// Placed furniture supplies its geometry through the stage mesh pass.
+/// Decode the same file once for its particle systems and idle controllers.
+pub(crate) fn stage_asset(vfs: &Vfs, path: &str) -> Result<FxAsset, String> {
+    let nif = crate::character::load_nif(vfs, path)?;
+    Ok(parse_asset(&nif, path, true))
+}
+
+fn addon_nodes(nif: &aether_nif::NifFile, scene: &MeshScene) -> Vec<(u32, usize)> {
+    use aether_nif::typed::{geometry::BsValueNode, Ctx, TypedBlock};
+    let Ok(ctx) = Ctx::of(&nif.header) else {
+        return Vec::new();
+    };
+    scene
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let name = node.name.to_ascii_lowercase();
+            let suffix = name.strip_prefix("addonnode")?;
+            let block = nif.blocks.get(node.block)?;
+            let value = if block.type_name == "BSValueNode" {
+                BsValueNode::decode(block, ctx).ok()?.value
+            } else {
+                suffix.trim().parse().ok()?
+            };
+            Some((value, index))
+        })
+        .collect()
+}
+
+fn parse_asset(nif: &aether_nif::NifFile, path: &str, stage: bool) -> FxAsset {
     let mut notes = Vec::new();
     let mut attach_node = None;
     if let Ok(ctx) = aether_nif::typed::Ctx::of(&nif.header) {
@@ -76,12 +122,13 @@ pub fn load_asset(vfs: &Vfs, path: &str) -> FxAsset {
             }
         }
     }
-    let scene = aether_core::mesh::meshes_from_nif(&nif);
+    let scene = aether_core::mesh::meshes_from_nif(nif);
+    let attachments = addon_nodes(nif, &scene);
     let mut meshes = Vec::new();
     for m in &scene.meshes {
         // Refraction shapes only distort what is behind them (their texture
         // is a normal map); the game draws them in no colour pass.
-        if m.hidden || m.marker || m.no_material || m.refraction {
+        if stage || m.hidden || m.marker || m.no_material || m.refraction {
             continue;
         }
         let mut f = fx_mesh(m);
@@ -91,43 +138,78 @@ pub fn load_asset(vfs: &Vfs, path: &str) -> FxAsset {
         meshes.push(f);
     }
     let mut needs_target = false;
-    let clips;
     let mut world_space = Vec::new();
-    let systems = match aether_core::decompile::decompile(&nif) {
-        Ok(d) => {
-            let mut v = systems_from_graph(&d.graph);
-            // Same order as systems_from_graph: particle system nodes by id.
-            let mut ids: Vec<_> = d.graph.nodes.iter().filter(|(_, n)| n.kind == aether_core::graph::NodeKind::ParticleSystem).map(|(id, _)| *id).collect();
-            ids.sort();
-            world_space = ids.iter().map(|id| d.graph.nodes[id].bool_or("World Space", true)).collect();
-            for desc in &mut v {
-                // Mesh emitters sample the NIF's own shapes when it has them.
-                desc.resolve_mesh_emitters(&mut |name: &str| {
-                    let mesh = scene.meshes.iter().find(|m| m.name == name)?;
-                    Some(MeshEmitterGeometry {
-                        vertices: mesh.vertices.iter().map(|v| (v.position, v.normal)).collect(),
-                        triangles: mesh.indices.chunks_exact(3).map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect(),
-                        world: mesh.world,
-                    })
-                });
-                if std::env::var("SDS_FX_DEBUG").is_ok() {
-                    eprintln!("FXDEBUG {path} {}: tex={:?} pal={:?} gc={} ga={} add={} tint={:?} bcs={}", desc.name, desc.texture, desc.greyscale_texture, desc.greyscale_color, desc.greyscale_alpha, desc.additive, desc.tint, desc.base_color_scale);
-                    for e in &desc.emitters {
-                        eprintln!("FXEMIT {path} {}: rate={} keys={} active={:?} window={}..{} loop={} life={}±{} max={}", desc.name, e.birth_rate, e.birth_keys.keys.len(), e.active_keys, e.start_time, e.stop_time, e.looping, e.life_span, e.life_span_variation, desc.max_particles);
+    let systems = if stage
+        && !nif
+            .blocks
+            .iter()
+            .any(|b| aether_core::mesh::is_particle_system(&b.type_name))
+    {
+        Vec::new()
+    } else {
+        match aether_core::decompile::decompile(nif) {
+            Ok(d) => {
+                let mut v = systems_from_graph(&d.graph);
+                // Same order as systems_from_graph: particle system nodes by id.
+                let mut ids: Vec<_> = d
+                    .graph
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.kind == aether_core::graph::NodeKind::ParticleSystem)
+                    .map(|(id, _)| *id)
+                    .collect();
+                ids.sort();
+                world_space = ids
+                    .iter()
+                    .map(|id| d.graph.nodes[id].bool_or("World Space", true))
+                    .collect();
+                for desc in &mut v {
+                    if desc.max_particles == 0 && !desc.emitters.is_empty() {
+                        // NiPSysData slot 41 refuses a new particle when its
+                        // active count reaches the authored vertex capacity.
+                        notes.push(format!("{path}: {} has no particle capacity", desc.name));
+                    }
+                    // Mesh emitters sample the NIF's own shapes when it has them.
+                    desc.resolve_mesh_emitters(&mut |name: &str| {
+                        let mesh = scene.meshes.iter().find(|m| m.name == name)?;
+                        Some(MeshEmitterGeometry {
+                            vertices: mesh
+                                .vertices
+                                .iter()
+                                .map(|v| (v.position, v.normal))
+                                .collect(),
+                            triangles: mesh
+                                .indices
+                                .chunks_exact(3)
+                                .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
+                                .collect(),
+                            world: mesh.world,
+                        })
+                    });
+                    if std::env::var("SDS_FX_DEBUG").is_ok() {
+                        eprintln!("FXDEBUG {path} {}: tex={:?} pal={:?} gc={} ga={} add={} tint={:?} bcs={}", desc.name, desc.texture, desc.greyscale_texture, desc.greyscale_color, desc.greyscale_alpha, desc.additive, desc.tint, desc.base_color_scale);
+                        for e in &desc.emitters {
+                            eprintln!("FXEMIT {path} {}: rate={} keys={} active={:?} window={}..{} loop={} life={}±{} max={}", desc.name, e.birth_rate, e.birth_keys.keys.len(), e.active_keys, e.start_time, e.stop_time, e.looping, e.life_span, e.life_span_variation, desc.max_particles);
+                        }
+                    }
+                    let unresolved = desc.unresolved_mesh_emitters();
+                    if !unresolved.is_empty() {
+                        needs_target = true;
+                        notes.push(sds_i18n::tf!(
+                            "{}: эмиттер по мешу цели ({}) — излучает с геометрии оружия",
+                            "{}: target-mesh emitter ({}) — emits from the weapon geometry",
+                            desc.name,
+                            unresolved.join(", ")
+                        ));
                     }
                 }
-                let unresolved = desc.unresolved_mesh_emitters();
-                if !unresolved.is_empty() {
-                    needs_target = true;
-                    notes.push(sds_i18n::tf!("{}: эмиттер по мешу цели ({}) — излучает с геометрии оружия", "{}: target-mesh emitter ({}) — emits from the weapon geometry", desc.name, unresolved.join(", ")));
-                }
+                v
             }
-            v
-        }
-        Err(aether_core::decompile::DecompileError::NoParticleSystems) => Vec::new(),
-        Err(e) => {
-            notes.push(sds_i18n::tf!("{path}: частицы не разобраны: {e}", "{path}: particles not parsed: {e}"));
-            Vec::new()
+            Err(aether_core::decompile::DecompileError::NoParticleSystems) => Vec::new(),
+            Err(e) => {
+                notes.push(sds_i18n::tf!("{path}: частицы не разобраны: {e}", "{path}: particles not parsed: {e}"));
+                Vec::new()
+            }
         }
     };
     // Shapes that emitters sample are spawn areas, not something drawn.
@@ -154,13 +236,32 @@ pub fn load_asset(vfs: &Vfs, path: &str) -> FxAsset {
         }
     }
     meshes.retain(|m| !emitter_shapes.iter().any(|n| n == &m.name));
-    clips = aether_core::sequence::sequences_from_nif(&nif).clips;
+    let mut clips = aether_core::sequence::sequences_from_nif(nif).clips;
+    if stage {
+        // A placed, unoccupied forge waits. Its first sequence is Bellows,
+        // an interaction that should never autoplay just because it comes first.
+        clips.retain(|c| {
+            ["Wait", "Idle", "AmIdle", "mIdle", "mLoop"]
+                .iter()
+                .any(|n| c.name.eq_ignore_ascii_case(n))
+        });
+    }
     if std::env::var("SDS_FX_DEBUG").is_ok() {
         for c in &clips {
             eprintln!("FXC {path} clip {} {:.2}s: {:?}", c.name, c.duration(), c.tracks.iter().map(|t| format!("{:?}", t.target)).collect::<Vec<_>>());
         }
     }
-    FxAsset { meshes, systems, needs_target, attach_node, clips, scene, world_space, notes }
+    FxAsset {
+        meshes,
+        systems,
+        needs_target,
+        attach_node,
+        clips,
+        scene,
+        world_space,
+        attachments,
+        notes,
+    }
 }
 
 /// An effect-shaded mesh as an FX mesh, its own world applied.
@@ -196,13 +297,21 @@ fn fx_mesh(m: &aether_core::mesh::RenderMesh) -> FxMesh {
 /// (0 emissive multiple, 5 alpha, 6-9 UV) and base colours, written the way
 /// the game's effect-shader controllers write them.
 fn animate_shader(m: &mut RenderMesh, floats: &[(u32, f32)], colors: &[[f32; 3]]) {
-    let mat = &mut m.material;
+    apply_effect(&mut m.material, &mut m.tint, floats, colors);
+}
+
+fn apply_effect(
+    mat: &mut aether_core::mesh::EffectMaterial,
+    tint: &mut [f32; 4],
+    floats: &[(u32, f32)],
+    colors: &[[f32; 3]],
+) {
     for rgb in colors {
         mat.base_color[0] = rgb[0];
         mat.base_color[1] = rgb[1];
         mat.base_color[2] = rgb[2];
     }
-    let mut alpha = m.tint[3];
+    let mut alpha = tint[3];
     for &(var, v) in floats {
         match var {
             0 => mat.base_color_scale = v,
@@ -216,7 +325,67 @@ fn animate_shader(m: &mut RenderMesh, floats: &[(u32, f32)], colors: &[[f32; 3]]
     }
     mat.base_color[3] = alpha;
     let s = mat.base_color_scale;
-    m.tint = [mat.base_color[0] * s, mat.base_color[1] * s, mat.base_color[2] * s, alpha];
+    *tint = [
+        mat.base_color[0] * s,
+        mat.base_color[1] * s,
+        mat.base_color[2] * s,
+        alpha,
+    ];
+}
+
+/// Read from the original mesh every frame so seeking back to an earlier
+/// time restores its authored material even if a controller has no key there.
+pub(crate) fn stage_material(
+    source: &RenderMesh,
+    surface: &mut aether_core::preview::Material,
+    clip: Option<(&SequenceClip, f32)>,
+    time: f32,
+) {
+    let mut floats: Vec<_> = source
+        .shader_anims
+        .iter()
+        .filter(|a| a.kind == ShaderAnimKind::Effect)
+        .filter_map(|a| a.sample(time).map(|v| (a.variable, v)))
+        .collect();
+    let mut colors: Vec<_> = source
+        .shader_color_anims
+        .iter()
+        .filter(|a| a.effect && a.variable == 0)
+        .filter_map(|a| a.sample(time))
+        .collect();
+    if let Some((clip, local)) = clip {
+        for track in &clip.tracks {
+            match (&track.target, &track.keys) {
+                (TrackTarget::EffectShaderFloat { node, variable }, TrackKeys::Float(keys))
+                    if node.eq_ignore_ascii_case(&source.name) =>
+                {
+                    if let Some(value) = keys.sample(local) {
+                        floats.push((*variable, value));
+                    }
+                }
+                (TrackTarget::EffectShaderColor { node }, TrackKeys::Color(keys))
+                    if node.eq_ignore_ascii_case(&source.name) =>
+                {
+                    if let Some(rgb) = aether_core::sequence::sample_color(keys, local) {
+                        colors.push(rgb);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    surface.details = source.material.clone();
+    surface.tint = source.tint;
+    if !floats.is_empty() || !colors.is_empty() {
+        apply_effect(&mut surface.details, &mut surface.tint, &floats, &colors);
+    }
+    let mat = &surface.details;
+    surface.uv = [
+        mat.uv_offset[0],
+        mat.uv_offset[1],
+        mat.uv_scale[0],
+        mat.uv_scale[1],
+    ];
 }
 
 fn push_mesh(m: &FxMesh, world: &Transform, out: &mut Vec<FxBatch>) {
@@ -248,8 +417,9 @@ pub struct FxPlayer {
     pub notes: Vec<String>,
     /// ADDN records: `AddOnNode<N>` index → model (set from the load order).
     pub addons: Option<Arc<HashMap<u32, String>>>,
-    /// Addon nodes of the last `draw`: (ADDN index, scene node).
-    last_addons: Vec<(u32, usize)>,
+    /// Notes are drained after each frame. Keep missing indices for the
+    /// lifetime of the loaded profile, including when many nodes share one.
+    missing_addons: HashSet<u32>,
 }
 
 pub struct Camera {
@@ -263,6 +433,12 @@ const DT: f32 = 1.0 / 60.0;
 const IDENTITY16: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 impl FxPlayer {
+    fn missing_addon(&mut self, index: u32) {
+        if self.missing_addons.insert(index) {
+            self.notes.push(format!("AddOnNode{index}: ADDN not found"));
+        }
+    }
+
     pub fn asset(&mut self, vfs: &Vfs, path: &str) -> Arc<FxAsset> {
         if let Some(a) = self.assets.get(path) {
             return a.clone();
@@ -291,17 +467,24 @@ impl FxPlayer {
         if depth >= 2 {
             return;
         }
-        for (k, (index, node)) in std::mem::take(&mut self.last_addons).into_iter().enumerate() {
+        for &(index, node) in &asset.attachments {
             let Some(model) = addons.get(&index) else {
-                let note = format!("AddOnNode{index}: ADDN not found");
-                if !self.notes.contains(&note) {
-                    self.notes.push(note);
-                }
+                self.missing_addon(index);
                 continue;
             };
             let a = self.asset(vfs, model);
             let child = |lt: f32| world_at(lt).compose(&Self::node_world_at(asset, node, lt));
-            self.draw_nested(vfs, &format!("{key}/addon{k}"), &a, &child, local_t, cam, None, out, depth + 1);
+            self.draw_nested(
+                vfs,
+                &format!("{key}/addon{node}"),
+                &a,
+                &child,
+                local_t,
+                cam,
+                None,
+                out,
+                depth + 1,
+            );
         }
     }
 
@@ -343,7 +526,7 @@ impl FxPlayer {
     /// The clip playing at `t` seconds into the art, and the time inside it:
     /// mBegin once, then mLoop looping (the BeginLoopEnd autoplay); a NIF
     /// with other sequences loops its first one.
-    fn clip_at(clips: &[SequenceClip], t: f32) -> Option<(&SequenceClip, f32)> {
+    pub(crate) fn clip_at(clips: &[SequenceClip], t: f32) -> Option<(&SequenceClip, f32)> {
         let named = |n: &str| clips.iter().find(|c| c.name.eq_ignore_ascii_case(n));
         let begin = named("mBegin");
         let looped = named("mLoop");
@@ -372,10 +555,6 @@ impl FxPlayer {
                             for e in &mut sim.desc.emitters {
                                 e.birth_rate = rate;
                                 e.birth_keys.keys.clear();
-                                e.active_keys.clear();
-                                e.start_time = f32::MIN;
-                                e.stop_time = f32::MAX;
-                                e.looping = true;
                             }
                         }
                     }
@@ -384,14 +563,14 @@ impl FxPlayer {
                     if let Some(active) = sample_bool(keys, t) {
                         for sim in sims.iter_mut().filter(|s| s.desc.name == *system) {
                             for e in &mut sim.desc.emitters {
+                                // The simulator applies both the controller
+                                // window and its active keys. A looping window
+                                // alone cannot switch an emitter off.
                                 e.active_keys.clear();
-                                if active {
-                                    e.start_time = f32::MIN;
-                                    e.stop_time = f32::MAX;
-                                } else {
-                                    e.start_time = f32::MAX;
-                                    e.stop_time = f32::MAX;
-                                }
+                                e.active_keys.push((0., active));
+                                e.start_time = 0.;
+                                e.stop_time = f32::MAX;
+                                e.looping = true;
                             }
                         }
                     }
@@ -531,17 +710,6 @@ impl FxPlayer {
             }
             push_mesh(&fx_mesh(&r), world, out);
         }
-        // Addon nodes where the art's animation has them now.
-        self.last_addons = scene
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                let lower = n.name.to_ascii_lowercase();
-                let index = lower.strip_prefix("addonnode")?.trim().parse::<u32>().ok()?;
-                Some((index, i))
-            })
-            .collect();
         if asset.systems.is_empty() {
             return;
         }
@@ -878,6 +1046,168 @@ pub fn ribbon(samples: &[([f32; 3], [f32; 3], f32)], color: [f32; 4], texture: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_addons_are_reported_once_even_after_notes_are_drained() {
+        let mut player = FxPlayer::default();
+        player.missing_addon(124);
+        assert_eq!(player.notes.len(), 1);
+        player.notes.clear();
+        player.missing_addon(124);
+        assert!(player.notes.is_empty());
+        player.missing_addon(235);
+        assert_eq!(player.notes.len(), 1);
+    }
+
+    #[test]
+    fn looping_idle_can_disable_a_positive_rate_emitter() {
+        use aether_core::{curve::FloatCurve, sequence::Track, sim::Emitter};
+        let system = "PBurst".to_owned();
+        let desc = SystemDesc {
+            name: system.clone(),
+            emitters: vec![Emitter::default()],
+            ..Default::default()
+        };
+        let mut sims = [Simulation::new(desc, 1)];
+        let clip = SequenceClip {
+            name: "AmIdle".into(),
+            start_time: 0.,
+            stop_time: 1.,
+            frequency: 1.,
+            looping: true,
+            tracks: vec![
+                Track {
+                    slot: 0,
+                    target: TrackTarget::EmitterActive {
+                        system: system.clone(),
+                    },
+                    keys: TrackKeys::Bool(vec![(0., false), (0.5, true)]),
+                },
+                Track {
+                    slot: 1,
+                    target: TrackTarget::EmitterBirthRate { system },
+                    keys: TrackKeys::Float(FloatCurve::parse("0=30")),
+                },
+            ],
+            text_keys: Vec::new(),
+            source_block: None,
+            list_index: 0,
+        };
+        for i in 0..30 {
+            FxPlayer::apply_sim_tracks(&mut sims, &clip, i as f32 * DT);
+            sims[0].step(DT);
+        }
+        assert!(sims[0].particles.is_empty());
+        for i in 30..60 {
+            FxPlayer::apply_sim_tracks(&mut sims, &clip, i as f32 * DT);
+            sims[0].step(DT);
+        }
+        assert_eq!(sims[0].particles.len(), 15);
+    }
+
+    #[test]
+    fn stage_addons_use_block_values_and_keep_placements_distinct() {
+        use aether_nif::typed::{
+            geometry::{BsValueNode, NiNode},
+            BlockRef, Ctx, StringIdx, TypedBlock,
+        };
+        let ctx = Ctx::sse();
+        let mut header = aether_nif::Header::new_sse();
+        header.strings.push("AddOnNode04".into());
+        let mut root = NiNode::default();
+        root.children = vec![BlockRef::new(1), BlockRef::new(2)];
+        let mut blocks = vec![root.encode(ctx)];
+        for value in [4, 235] {
+            let mut addon = BsValueNode::default();
+            addon.node.av.net.name = StringIdx(0);
+            addon.node.av.translation = [value as f32, 0., 0.];
+            addon.value = value;
+            blocks.push(addon.encode(ctx));
+        }
+        let file = aether_nif::NifFile {
+            header,
+            blocks,
+            roots: vec![0],
+        };
+        let asset = parse_asset(&file, "fixture", true);
+        assert_eq!(asset.attachments, vec![(4, 1), (235, 2)]);
+        for &(value, node) in &asset.attachments {
+            assert_eq!(FxPlayer::node_world_at(&asset, node, 0.).t[0], value as f32);
+        }
+    }
+
+    #[test]
+    fn stage_shader_tracks_restore_authored_values_and_scale_tint_once() {
+        use aether_nif::typed::{
+            geometry::{vf, BsTriShape, NiNode, SseVertex},
+            shaders::BSEffectShaderProperty,
+            BlockRef, Ctx, StringIdx, TypedBlock,
+        };
+        let ctx = Ctx::sse();
+        let mut header = aether_nif::Header::new_sse();
+        header.strings.push("Glow:0".into());
+        let mut root = NiNode::default();
+        root.children = vec![BlockRef::new(1)];
+        let mut shape = BsTriShape::default();
+        shape.av.net.name = StringIdx(0);
+        shape.shader_property = BlockRef::new(2);
+        shape.vertices = vec![SseVertex::default(); 3];
+        shape.vertices[1].position = [1., 0., 0.];
+        shape.vertices[2].position = [0., 1., 0.];
+        shape.triangles = vec![[0, 1, 2]];
+        shape.vertex_desc = (vf::VERTEX << 44) | 4;
+        shape.num_vertices = 3;
+        shape.num_triangles = 1;
+        shape.data_size = 54;
+        let mut shader = BSEffectShaderProperty::default();
+        shader.shader_flags2 = 0;
+        shader.base_color = [1., 0.5, 0.25, 0.75];
+        shader.base_color_scale = 2.;
+        let file = aether_nif::NifFile {
+            header,
+            roots: vec![0],
+            blocks: vec![root.encode(ctx), shape.encode(ctx), shader.encode(ctx)],
+        };
+        let asset = parse_asset(&file, "fixture", true);
+        assert!(
+            asset.meshes.is_empty(),
+            "stage geometry belongs to the mesh pass"
+        );
+        let src = &asset.scene.meshes[0];
+        let mut surface = aether_core::preview::Material::from(src);
+        let tracks = [(0, 0.8), (5, 0.48), (8, 0.25)]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, (variable, value))| aether_core::sequence::Track {
+                slot,
+                target: TrackTarget::EffectShaderFloat {
+                    node: "Glow:0".into(),
+                    variable,
+                },
+                keys: TrackKeys::Float(aether_core::curve::FloatCurve::parse(&format!(
+                    "0={value}"
+                ))),
+            })
+            .collect();
+        let clip = SequenceClip {
+            name: "Wait".into(),
+            start_time: 0.,
+            stop_time: 1.,
+            frequency: 1.,
+            looping: true,
+            tracks,
+            text_keys: Vec::new(),
+            source_block: None,
+            list_index: 0,
+        };
+        stage_material(src, &mut surface, Some((&clip, 0.)), 0.);
+        assert_eq!(surface.tint, [0.8, 0.4, 0.2, 0.48]);
+        assert_eq!(surface.details.base_color[3], 0.48);
+        assert_eq!(surface.uv, [0., 0.25, 1., 1.]);
+        stage_material(src, &mut surface, None, 0.);
+        assert_eq!(surface.tint, src.tint);
+        assert_eq!(surface.details, src.material);
+    }
 
     #[test]
     fn trail_toml_subset() {

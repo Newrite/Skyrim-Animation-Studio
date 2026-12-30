@@ -93,6 +93,35 @@ fn camera_eye(cam: &crate::app::Camera) -> [f32;3] {
     ]
 }
 
+/// Locate an opaque surface on the live pose or room. Alpha textures
+/// are not sampled by this geometric probe.
+fn probe(
+    eye: [f32; 3],
+    vp: &[f32; 16],
+    uv: [f32; 2],
+    meshes: &[DrawMesh<'_>],
+) -> Option<([f32; 3], String)> {
+    use aether_render::render::pick::{perspective_ray, ray_distance};
+    let d = perspective_ray(vp, uv).to_array();
+    let (t, m) = meshes
+        .iter()
+        .filter(|m| !m.blend && !m.surface.effect)
+        .filter_map(|m| {
+            let dist = ray_distance(eye, d, m.indices, |i| m.vertices.get(i).map(|v| v.pos))?;
+            (dist >= 2.).then_some((dist, m))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let at: [f32; 3] = std::array::from_fn(|i| eye[i] + d[i] * t);
+    let lamp = std::array::from_fn(|i| at[i] - d[i] * t.min(60.) * 0.2);
+    Some((
+        lamp,
+        format!(
+            "Surface {uv:.4?} {at:.2?} lamp {lamp:.2?} {} {}",
+            m.id, m.texture
+        ),
+    ))
+}
+
 pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
     crate::paired::sync(app);
     ui.horizontal(|ui| {
@@ -114,6 +143,18 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             ui.add(egui::Slider::new(&mut app.camera.fov, 15.0..=100.0)
                 .text(sds_i18n::t!("Вертикальный угол обзора", "Vertical FOV")).suffix("°"));
             let rig = &mut app.scene.studio;
+            ui.checkbox(&mut rig.image_space, sds_i18n::t!("Цветокоррекция", "Display transform"));
+            if rig.image_space && !rig.vanilla_grade {
+                ui.checkbox(&mut rig.auto_exposure, sds_i18n::t!("Автоэкспозиция", "Auto exposure"));
+            }
+            ui.checkbox(&mut rig.supersample, sds_i18n::t!("SSAA 2x2", "Supersample 2x2"));
+            if rig.image_space {
+                ui.checkbox(&mut rig.vanilla_grade, sds_i18n::t!("IMGS (Skyrim)", "Use vanilla IMGS"));
+            }
+            ui.checkbox(&mut rig.fog, sds_i18n::t!("Туман интерьера", "Cell fog"));
+            ui.add(egui::Slider::new(&mut rig.ev, -5.0..=5.0).text(sds_i18n::t!("Экспозиция (EV)", "Exposure (EV)")));
+            ui.add(egui::Slider::new(&mut rig.occlusion, 0.0..=2.0).text(sds_i18n::t!("Фоновое затенение", "Ambient occlusion")));
+            ui.add(egui::Slider::new(&mut rig.contacts, 0.0..=1.0).text(sds_i18n::t!("Контактные тени", "Contact shadows")));
             let labels = ["CS", "Базовый цвет", "Нормали", "Шероховатость", "Металличность", "AO", "Тип материала", "Обычное освещение"];
             for (i, label) in aether_core::preview::CHANNELS.iter().enumerate() {
                 ui.radio_value(&mut rig.channel, i as u32, if sds_i18n::en() { *label } else { labels[i] });
@@ -127,6 +168,7 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             ui.add(egui::Slider::new(&mut rig.key, 0.0..=4.0).text(sds_i18n::t!("Ключевой", "Key")));
             ui.add(egui::Slider::new(&mut rig.fill, 0.0..=4.0).text(sds_i18n::t!("Заполняющий", "Ambient")));
             ui.collapsing(sds_i18n::t!("Точечный свет","Point light"), |ui| {
+                ui.small(sds_i18n::t!("Shift + щелчок по модели ставит свет перед поверхностью.", "Shift + click places the light in front of a surface."));
                 ui.add(egui::Slider::new(&mut rig.power, 0.0..=8.0).text(sds_i18n::t!("Мощность","Power")));
                 ui.add(egui::Slider::new(&mut rig.radius, 1.0..=5000.0).logarithmic(true).text(sds_i18n::t!("Радиус","Radius")));
                 ui.color_edit_button_rgb(&mut rig.color);
@@ -393,14 +435,12 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
 
     crate::precision_view::draw(app, t, &root_at, &mut overlay);
 
-    let room=app.room.as_ref().filter(|_|!app.scene.strain);
-    let meshes: Vec<DrawMesh> = room.into_iter().flat_map(|r|r.geometry.iter()).chain(&skinned).map(|s| s.draw()).collect();
     // Key light over the camera's shoulder, so the side we look at is lit.
     let to_eye = [eye[0] - cam.target[0], eye[1] - cam.target[1], eye[2] - cam.target[2]];
     let light = app.scene.studio.direction(to_eye);
     // Effects: PIE art and Precision trails (simulations live in app.fx).
     let mut fx_batches = Vec::new();
-    let fx_notes: Vec<String>;
+    let mut fx_notes: Vec<String>;
     {
         let norm = |v: [f32; 3]| {
             let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
@@ -410,11 +450,19 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         let right = norm([fwd[1], -fwd[0], 0.0]);
         let up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]];
         let fcam = crate::fx::Camera { eye, right, up };
+        if let Some(room) = app.room.as_mut().filter(|_| !app.scene.strain) {
+            room.update_effects(t, &fcam);
+        }
         let mut player = std::mem::take(&mut app.fx);
         if player.addons.is_none() {
             player.addons = app.loaded.as_ref().map(|l| std::sync::Arc::new(l.db.addon_models()));
         }
         player.begin_frame();
+        if let (Some(room), Some(loaded)) = (&app.room, &app.loaded) {
+            if !app.scene.strain {
+                room.draw_particles(&loaded.vfs, &mut player, t, &fcam, &mut fx_batches);
+            }
+        }
         if app.scene.show_fx {
             if let (Some(doc), Some(l)) = (&app.doc, &app.loaded) {
                 let items: Vec<(f32, &str)> = doc.annos.iter().map(|a| (a.time, a.text.as_str())).collect();
@@ -539,9 +587,68 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
             });
         }
     }
+    let room = app.room.as_ref().filter(|_| !app.scene.strain);
+    let meshes: Vec<DrawMesh> = room
+        .into_iter()
+        .flat_map(|r| r.geometry.iter())
+        .chain(&skinned)
+        .map(|s| s.draw())
+        .collect();
+    if resp.clicked() && ui.input(|i| i.modifiers.shift) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let uv = [
+                (pos.x - rect.left()) / rect.width(),
+                (pos.y - rect.top()) / rect.height(),
+            ];
+            if let Some((point, note)) = probe(eye, &view_proj, uv, &meshes) {
+                let rig = &mut app.scene.studio;
+                rig.point = point;
+                if rig.power <= 0. {
+                    rig.power = 1.;
+                }
+                fx_notes.push(note);
+            }
+        }
+    }
+    if !meshes.is_empty() && app.character.is_some() && room.is_some() {
+        static PROBE: std::sync::Once = std::sync::Once::new();
+        PROBE.call_once(|| {
+            if let Ok(points) = std::env::var("SDS_PROBE") {
+                for pair in points.split(';') {
+                    if let Some((u, v)) = pair.split_once(',') {
+                        if let (Ok(u), Ok(v)) = (u.parse(), v.parse()) {
+                            if let Some((_, note)) = probe(eye, &view_proj, [u, v], &meshes) {
+                                eprintln!("{note}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     let mut studio = app.scene.studio;
-    if app.scene.strain { studio.channel = 8; }
-    let frame = Frame { room:room.filter(|_|app.scene.use_stage_lighting).and_then(|r|r.lighting.as_ref()), eye, studio, view_proj, light, meshes, lines, overlay, fx: fx_batches, shells, clear: [0.085, 0.09, 0.105], clear_alpha: 1.0, ambient: 0.0 };
+    if app.scene.strain {
+        studio.channel = 8;
+    }
+    let frame = Frame {
+        focus_distance: app.camera.dist,
+        vfs: app.loaded.as_ref().map(|l| &*l.vfs),
+        room: room
+            .filter(|_| app.scene.use_stage_lighting)
+            .and_then(|r| r.lighting.as_ref()),
+        eye,
+        studio,
+        view_proj,
+        light,
+        meshes,
+        lines,
+        overlay,
+        fx: fx_batches,
+        shells,
+        clear: [0.085, 0.09, 0.105],
+        clear_alpha: 1.0,
+        ambient: 0.0,
+    };
     let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
     // Effect textures are often written without the textures\ prefix (handled there).
     let mut load = |path: &str| crate::character::load_texture(vfs.as_ref()?, path);
