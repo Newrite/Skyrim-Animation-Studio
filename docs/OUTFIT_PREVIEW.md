@@ -50,6 +50,11 @@ MO2 profile. Re-export a version 2 stage after changing plugin winners.
    Save a project to retain references to the outfit, room, light rig, clip,
    camera and display state. Reopening requires the same source assets.
 
+**Skeleton → Mesh bones** limits links to visible mesh bindings and their
+parent chains. Turn it off to see the complete skeleton and SMP overlay.
+The timeline clamps saved project times and screenshot offsets to the
+loaded clip duration. Frame capture retains subframe times.
+
 ## Matching a shot
 
 Shift-click an opaque triangle on the posed character or stage to position

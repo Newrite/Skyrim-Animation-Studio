@@ -30,6 +30,7 @@ pub struct SceneState {
     pub view3d: bool,
     pub show_body: bool,
     pub show_skeleton: bool,
+    pub mesh_bones_only: bool,
     pub follow: bool,
     pub show_precision: bool,
     pub show_trails: bool,
@@ -160,6 +161,7 @@ pub fn capture(app: &StudioApp) -> Project {
             view3d: s.view3d,
             show_body: s.show_body,
             show_skeleton: s.show_skeleton,
+            mesh_bones_only: s.mesh_bones_only,
             follow: s.follow,
             show_precision: s.show_precision,
             show_trails: s.show_trails,
@@ -208,6 +210,14 @@ pub fn default_dir() -> PathBuf {
 
 pub fn autosave_path() -> PathBuf {
     crate::settings::dir().join("last_session.sdsproj")
+}
+
+/// A replacement clip can be shorter than the saved timeline. Keep subframe precision.
+pub(crate) fn clip_time(t: f32, duration: Option<f32>) -> f32 {
+    if !t.is_finite() {
+        return 0.;
+    }
+    t.clamp(0., duration.unwrap_or(f32::MAX).max(0.))
 }
 
 /// Put a project into the studio. Needs the load order for vfs clips and
@@ -340,6 +350,7 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
     sc.view3d = s.view3d;
     sc.show_body = s.show_body;
     sc.show_skeleton = s.show_skeleton;
+    sc.mesh_bones_only = s.mesh_bones_only;
     sc.follow = s.follow;
     sc.show_precision = s.show_precision;
     sc.show_trails = s.show_trails;
@@ -360,7 +371,7 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
         app.camera.dist = c[2];
         app.camera.target = [c[3], c[4], c[5]];
     }
-    app.play.time = p.time;
+    app.play.time = clip_time(p.time, app.doc.as_ref().map(|d| d.duration()));
     app.play.speed = if p.speed > 0.0 { p.speed } else { 1.0 };
     app.play.looping = p.looping;
     app.play.playing = false;
@@ -382,6 +393,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_stays_inside_current_clip() {
+        assert_eq!(clip_time(4.1, Some(3.)), 3.);
+        assert_eq!(clip_time(-0.2, Some(3.)), 0.);
+        assert_eq!(clip_time(0.122, Some(3.)), 0.122);
+        assert_eq!(clip_time(f32::NAN, None), 0.);
+        assert_eq!(clip_time(4.1, None), 4.1);
+    }
+
+    #[test]
     fn round_trip_file() {
         let p = Project {
             version: 1,
@@ -393,6 +413,7 @@ mod tests {
             vertical_fov: Some(63.),
             stage_lighting: Some(false),
             supersample: true,
+            scene: SceneState { mesh_bones_only: true, ..Default::default() },
             auto_exposure: Some(false),
             optics: Some((-1.5, 0.6, 0.4, false, true, true)),
             lamp: Some([10., 20., 30., 100., 1., 0.5, 0.2, 2.]),
@@ -417,11 +438,13 @@ mod tests {
         assert_eq!(back.optics, p.optics);
         assert_eq!(back.auto_exposure, p.auto_exposure);
         assert!(back.supersample);
+        assert!(back.scene.mesh_bones_only);
         assert_eq!(back.stage_lighting, p.stage_lighting);
         assert_eq!(back.annos.unwrap()[0].1, "HitFrame");
         assert!(matches!(back.source, Some(Source::Vfs(_))));
         // Old/partial files load with defaults.
         let partial: Project = serde_json::from_str(r#"{"time": 2.0}"#).unwrap();
         assert_eq!(partial.time, 2.0);
+        assert!(!partial.scene.mesh_bones_only);
     }
 }

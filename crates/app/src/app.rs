@@ -92,6 +92,7 @@ pub struct SceneOptions {
     pub view3d: bool,
     pub show_body: bool,
     pub show_skeleton: bool,
+    pub mesh_bones_only: bool,
     pub follow: bool,
     pub show_precision: bool,
     /// Size capsules as the player (Precision's player multipliers and recoil switch).
@@ -280,6 +281,7 @@ impl StudioApp {
                 view3d: true,
                 show_body: true,
                 show_skeleton: false,
+                mesh_bones_only: false,
                 follow: true,
                 show_precision: true,
                 precision_player: false,
@@ -993,7 +995,7 @@ impl StudioApp {
                 self.apply_outfit(outfit);
             }
             if let Some(time) = time {
-                self.play.time = time;
+                self.play.time = crate::project::clip_time(time, self.doc.as_ref().map(|d| d.duration()));
             }
             if select.is_some() {
                 self.selected = select;

@@ -122,6 +122,26 @@ fn probe(
     ))
 }
 
+/// Keep parent chains so the visible links remain connected. Stop on
+/// shared ancestors, invalid parents and cycles.
+fn bone_paths(parents: &[i16], seeds: impl Iterator<Item = usize>) -> Vec<bool> {
+    let mut mask = vec![false; parents.len()];
+    for mut id in seeds {
+        while id < mask.len() && !mask[id] {
+            mask[id] = true;
+            id = parents[id] as usize;
+        }
+    }
+    mask
+}
+
+#[test]
+fn overlay_keeps_shared_ancestors_and_skips_unbound_helpers() {
+    let parents = [-1, 0, 1, 1, 3, 5, 6];
+    let mask = bone_paths(&parents, [2, 3, 5, 99].into_iter());
+    assert_eq!(mask, [true, true, true, true, false, true, false]);
+}
+
 pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
     crate::paired::sync(app);
     ui.horizontal(|ui| {
@@ -188,6 +208,10 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         });
         ui.checkbox(&mut app.scene.show_body, sds_i18n::t!("Тело", "Body"));
         ui.checkbox(&mut app.scene.show_skeleton, sds_i18n::t!("Скелет", "Skeleton"));
+        if app.scene.show_skeleton || !app.scene.show_body {
+            ui.checkbox(&mut app.scene.mesh_bones_only, sds_i18n::t!("Кости мешей", "Mesh bones"))
+                .on_hover_text(sds_i18n::t!("Только привязки видимых частей и их родители", "Only visible mesh bindings and their parents"));
+        }
         ui.checkbox(&mut app.scene.root_motion, "Root motion");
         if app.character.as_ref().is_some_and(|c| !c.smp_files.is_empty()) {
             ui.checkbox(&mut app.scene.smp, "SMP");
@@ -354,16 +378,27 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
     }
     if let (Some(c), Some(m)) = (&app.character, &model) {
         if app.scene.show_skeleton || !app.scene.show_body || c.meshes.is_empty() {
+            let paths = (app.scene.mesh_bones_only && !c.meshes.is_empty()).then(|| {
+                let seeds = c.meshes.iter()
+                    .filter(|mesh| c.pieces.get(mesh.piece).is_none_or(|piece| piece.visible))
+                    .flat_map(|mesh| {
+                        mesh.bones.iter().filter_map(|(bone, _)| bone.havok)
+                            .chain(mesh.rigid.as_ref().and_then(|(bone, _)| bone.havok))
+                    });
+                bone_paths(&c.skeleton.parents, seeds)
+            });
             for (i, &p) in c.skeleton.parents.iter().enumerate() {
-                if p < 0 || i >= m.len() {
+                if p < 0 || p as usize >= m.len() || i >= m.len() || paths.as_ref().is_some_and(|v| !v[i]) {
                     continue;
                 }
                 let a = root.transform_point(m[p as usize].t);
                 let b = root.transform_point(m[i].t);
                 line(&mut overlay, a, b, [1.0, 0.85, 0.25, 1.0]);
             }
-            for (a, b, dynamic) in app.smp.links() {
-                line(&mut overlay, a, b, if dynamic { [0.3, 0.9, 1.0, 1.0] } else { [0.5, 0.5, 0.6, 0.6] });
+            if paths.is_none() {
+                for (a, b, dynamic) in app.smp.links() {
+                    line(&mut overlay, a, b, if dynamic { [0.3, 0.9, 1.0, 1.0] } else { [0.5, 0.5, 0.6, 0.6] });
+                }
             }
         }
     }
