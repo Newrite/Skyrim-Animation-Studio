@@ -28,11 +28,11 @@ Edited clips are written to a separate output mod folder; the source mods are ne
 ```
 git clone <repository url>
 cd <repository folder>
-cargo build --release -p sds-anim-studio
+cargo +1.95.0 build --locked --release -p sds-anim-studio
 ```
 
-- **Requirements:** Windows (rendering is wgpu; sound uses XAudio2 2.9 from Windows 10/11) and Rust stable.
-- **Dependencies:** the Aether and serde-hkx crates the studio needs are vendored in [`vendor/`](vendor/README.md).
+- **Requirements:** Windows (rendering is wgpu; sound uses XAudio2 2.9 from Windows 10/11) and Rust 1.95.0 (`rustup toolchain install 1.95.0`).
+- **Dependencies:** Git needs read access to [Newrite/AetherRust](https://github.com/Newrite/AetherRust) for the first build. Cargo uses the Git CLI and the revision pinned in the root `Cargo.toml`. See [Aether development](docs/AETHER.md) for local overrides. [serde-hkx](vendor/README.md) is bundled.
 - **First start:** run `target\release\sds-anim-studio.exe`, then in the Library tab pick the MO2 folder and profile (or a plain Data folder) and press Load.
 
 ## License

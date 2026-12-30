@@ -312,11 +312,11 @@
 ```
 git clone <адрес репозитория>
 cd <папка репозитория>
-cargo build --release -p sds-anim-studio
-cargo test
+cargo +1.95.0 build --locked --release -p sds-anim-studio
+cargo +1.95.0 test --locked
 ```
 
-Rust stable (проверено на x86_64-pc-windows-gnu; msvc тоже подходит). Всё нужное лежит в репозитории: крейты Aether (`vendor/aether`: nif, core, codecs; GPL-3.0) и serde-hkx от SARDONYX (`vendor/serde-hkx`, MIT/Apache-2.0), без их тестовых данных. Готовый exe — `target\release\sds-anim-studio.exe`. При первом запуске укажите во вкладке «Библиотека» папку MO2 и профиль (или папку Data), а рядом с exe появятся `sds_anim_studio.json` и папка `Output`.
+Установите Rust 1.95.0 и настройте доступ Git к [AetherRust](https://github.com/Newrite/AetherRust) (GPL-3.0). Cargo загрузит [закреплённую ревизию](docs/AETHER.md). В `vendor/serde-hkx` хранится serde-hkx от SARDONYX (MIT/Apache-2.0). Готовый exe — `target\release\sds-anim-studio.exe`. При первом запуске укажите во вкладке «Библиотека» папку MO2 и профиль (или папку Data), а рядом с exe появятся `sds_anim_studio.json` и папка `Output`.
 
 Проверка интерфейса без ручного запуска:
 `sds-anim-studio.exe --screenshot out.png --open "<путь в Data>" --time 0.75 --select 3 [--oar] [--dist 200] [--yaw 25] [--skeleton] [--save]`. `--npc <EditorID>` одевает персонажа, `--tab npc|scene|anno|inspector|oar|scar|combo`, `--project <файл>` открывает проект, `--save-project <файл>` сохраняет состояние перед снимком открывает вкладку; `--open` принимает и путь на диске, `--select-text <подстрока>` выделяет аннотацию, `--target-dist` и `--target-angle` ставят цель. `--save` добавляет тестовую аннотацию и сохраняет HKX, чтобы проверить запись от начала до конца.

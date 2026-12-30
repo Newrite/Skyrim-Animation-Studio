@@ -1,5 +1,6 @@
 # Build output
 /target/
+/.cargo/aether-local.toml
 
 # Local builds, studio settings, sessions and saved clips
 /dist/

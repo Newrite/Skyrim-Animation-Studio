@@ -15,9 +15,8 @@ sds-vfs = { path = "../vfs" }
 sds-hkx = { path = "../hkx" }
 sds-anno = { path = "../anno" }
 sds-records = { path = "../records" }
-# PNG encoder for the --screenshot harness.
-aether-core = { path = "../../vendor/aether/core" }
-aether-nif = { path = "../../vendor/aether/nif" }
+aether-core.workspace = true
+aether-nif.workspace = true
 
 eframe = "0.34"
 egui = "0.34"

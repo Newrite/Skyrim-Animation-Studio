@@ -4,7 +4,7 @@
 
 ## Сборка
 
-В PowerShell из корня Studio выполните
+Для первой сборки нужен доступ Git к [AetherRust](https://github.com/Newrite/AetherRust). [Как работать с локальной копией Aether](AETHER.md). В PowerShell из корня Studio выполните
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.95.0'
@@ -14,7 +14,7 @@ $studio = '.\target\debug\sds-anim-studio.exe'
 
 ## Снимок интерьера
 
-Для первичного импорта положите рядом с каталогом Studio репозитории `Skyrim VFX Editor Rust` и `CollisionTool` или передайте их корни через `-Aether` и `-CollisionTool`. Импортёр собирается в `target/cell-import`. Модули Aether читают ESP и NIF и вычисляют поворот объектов. CollisionTool извлекает рёбра коллизий. Следующая команда создаёт новый файл в текущем каталоге.
+Для первичного импорта положите `CollisionTool` рядом с каталогом Studio или передайте путь к его корню через `-CollisionTool`. Скрипт запускает `studio-cell-import` из workspace Studio с общим `Cargo.lock`. Вместо прежнего аргумента `-Aether` для локальной разработки используйте [Cargo patch](AETHER.md). Модули Aether читают ESP и NIF и вычисляют поворот объектов. CollisionTool извлекает рёбра коллизий. Следующая команда создаёт новый файл в текущем каталоге.
 
 ```powershell
 .\tools\Import-Cell.ps1 -Instance C:/SkyrimRP/MO2 -Profile 'REBORN Beta 0.5' -Plugin RP_Mapping.esp -Cell 83FE96 -OutputFile "$PWD/room.json"

@@ -285,11 +285,11 @@ Run `dist\sds-anim-studio.exe`. Nothing needs installing beyond system DLLs. Set
 ```
 git clone <repository url>
 cd <repository folder>
-cargo build --release -p sds-anim-studio
-cargo test
+cargo +1.95.0 build --locked --release -p sds-anim-studio
+cargo +1.95.0 test --locked
 ```
 
-Rust stable (tested on x86_64-pc-windows-gnu; msvc works too). Everything needed is in the repository: the Aether crates (`vendor/aether`: nif, core, codecs; GPL-3.0) and SARDONYX's serde-hkx (`vendor/serde-hkx`, MIT/Apache-2.0), without their test data. The exe lands in `target\release\sds-anim-studio.exe`. On first start pick the MO2 folder and profile (or a Data folder) in the Library tab; `sds_anim_studio.json` and an `Output` folder appear next to the exe.
+Install Rust 1.95.0 and set up Git access to [AetherRust](https://github.com/Newrite/AetherRust) (GPL-3.0). Cargo fetches the [pinned revision](docs/AETHER.md). SARDONYX's serde-hkx is bundled in `vendor/serde-hkx` (MIT/Apache-2.0). The exe lands in `target\release\sds-anim-studio.exe`. On first start pick the MO2 folder and profile (or a Data folder) in the Library tab; `sds_anim_studio.json` and an `Output` folder appear next to the exe.
 
 **UI check without manual runs:**
 

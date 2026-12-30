@@ -142,18 +142,38 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "aether-codecs"
 version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=2c5eb912d7565341221a10e38ecf0b1c5d1ee92e#2c5eb912d7565341221a10e38ecf0b1c5d1ee92e"
 
 [[package]]
 name = "aether-core"
 version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=2c5eb912d7565341221a10e38ecf0b1c5d1ee92e#2c5eb912d7565341221a10e38ecf0b1c5d1ee92e"
 dependencies = [
  "aether-codecs",
  "aether-nif",
 ]
 
 [[package]]
+name = "aether-esp"
+version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=2c5eb912d7565341221a10e38ecf0b1c5d1ee92e#2c5eb912d7565341221a10e38ecf0b1c5d1ee92e"
+dependencies = [
+ "aether-codecs",
+]
+
+[[package]]
 name = "aether-nif"
 version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=2c5eb912d7565341221a10e38ecf0b1c5d1ee92e#2c5eb912d7565341221a10e38ecf0b1c5d1ee92e"
+
+[[package]]
+name = "aether-world"
+version = "0.1.0"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=2c5eb912d7565341221a10e38ecf0b1c5d1ee92e#2c5eb912d7565341221a10e38ecf0b1c5d1ee92e"
+dependencies = [
+ "aether-core",
+ "aether-esp",
+]
 
 [[package]]
 name = "ahash"
@@ -3384,6 +3404,18 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
+name = "studio-cell-import"
+version = "0.2.0"
+dependencies = [
+ "aether-core",
+ "aether-esp",
+ "aether-nif",
+ "aether-world",
+ "sds-vfs",
+ "serde_json",
+]
 
 [[package]]
 name = "syn"

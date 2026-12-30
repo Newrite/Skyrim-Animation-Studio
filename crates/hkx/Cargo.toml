@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Skyrim SE animation HKX: clip info, annotations"
 
-# Same serde-hkx checkout the Aether build copy uses.
 [dependencies]
 serde_hkx = { path = "../../vendor/serde-hkx/serde_hkx" }
 havok_types = { path = "../../vendor/serde-hkx/crates/havok_types" }
@@ -14,5 +13,5 @@ indexmap = "2"
 
 [dev-dependencies]
 # KF reader for checking the decoder against hkxcmd-exported keys.
-aether-nif = { path = "../../vendor/aether/nif" }
-aether-core = { path = "../../vendor/aether/core" }
+aether-nif.workspace = true
+aether-core.workspace = true

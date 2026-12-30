@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/vfs", "crates/hkx", "crates/anno", "crates/records", "crates/i18n", "crates/app", "crates/proj", "crates/proj-studio"]
+members = [
+    "crates/vfs", "crates/hkx", "crates/anno", "crates/records", "crates/i18n",
+    "crates/app", "crates/proj", "crates/proj-studio", "tools/cell-import",
+]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -8,6 +11,13 @@ version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0"
 authors = ["CultCCC"]
+
+[workspace.dependencies]
+aether-codecs = { git = "https://github.com/Newrite/AetherRust.git", rev = "2c5eb912d7565341221a10e38ecf0b1c5d1ee92e" }
+aether-core = { git = "https://github.com/Newrite/AetherRust.git", rev = "2c5eb912d7565341221a10e38ecf0b1c5d1ee92e" }
+aether-esp = { git = "https://github.com/Newrite/AetherRust.git", rev = "2c5eb912d7565341221a10e38ecf0b1c5d1ee92e" }
+aether-nif = { git = "https://github.com/Newrite/AetherRust.git", rev = "2c5eb912d7565341221a10e38ecf0b1c5d1ee92e" }
+aether-world = { git = "https://github.com/Newrite/AetherRust.git", rev = "2c5eb912d7565341221a10e38ecf0b1c5d1ee92e" }
 
 # Same profiles as Aether: egui/wgpu are slow at opt-level 0.
 [profile.dev]

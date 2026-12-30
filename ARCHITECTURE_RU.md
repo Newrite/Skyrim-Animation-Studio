@@ -18,7 +18,7 @@
 
 **Почему Aether:** 70% «тяжёлого» уже есть и проверено на ваших данных — NIF, skinning, текстуры, BSA, ESP, частицы VFX (требование 4 прямо говорит брать рендер оттуда). egui — immediate-mode, как ImGui в DS Anim Studio, поэтому похожий интерфейс делается естественно (докинг через `egui_dock`).
 
-Оригинал `Skyrim VFX editor` не трогаем: студия — отдельный Cargo-workspace, нужные крейты Aether (nif, core, codecs) и serde-hkx лежат копией в `vendor/`.
+Studio и импортёр интерьеров используют общий Cargo workspace. Крейты Aether (`nif`, `core`, `codecs`, `esp`, `world`) подключены из Git через [workspace.dependencies](Cargo.toml). В `vendor/` хранится serde-hkx.
 
 ## 3. Архитектура
 

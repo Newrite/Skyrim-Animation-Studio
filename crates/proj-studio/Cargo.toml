@@ -14,7 +14,7 @@ sds-i18n = { path = "../i18n" }
 sds-vfs = { path = "../vfs" }
 sds-records = { path = "../records" }
 sds-proj = { path = "../proj" }
-aether-core = { path = "../../vendor/aether/core" }
+aether-core.workspace = true
 eframe = "0.34"
 egui = "0.34"
 serde = { version = "1", features = ["derive"] }

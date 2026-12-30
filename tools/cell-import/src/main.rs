@@ -1,3 +1,5 @@
+include!(concat!(env!("OUT_DIR"), "/collision.rs"));
+
 use aether_esp::world::{enabled_placement, model_path, RefrView, WorldIndex, REFR_DELETED};
 use aether_esp::{resolve::RecordSource, GlobalId, LoadedSet, PluginFile};
 use aether_world::scene::refr_rows;
