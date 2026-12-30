@@ -10,6 +10,7 @@
 
 use aether_core::mesh::BlendMode;
 use aether_render::display::{Display, Input};
+use aether_render::uploads::{stream, Support, Upload};
 use aether_render::render::{
     gpu::{self, MeshLayouts, DEPTH_FORMAT, HDR_FORMAT, MSAA_SAMPLES as MSAA},
     scene,
@@ -79,6 +80,28 @@ pub struct DrawMesh<'a> {
     /// Alpha-blended over what is already drawn (texture alpha), after the
     /// opaque meshes, without depth writes: face scars and marks.
     pub blend: bool,
+}
+
+impl DrawMesh<'_> {
+    fn texture_paths(&self) -> [&str; 13] {
+        let l = &self.surface.lighting;
+        let slot7 = if !l.backlight_texture.is_empty() {
+            &l.backlight_texture
+        } else {
+            &l.specular_texture
+        };
+        let aux = if self.surface.effect {
+            &self.surface.details.greyscale_texture
+        } else {
+            &l.normal_texture
+        };
+        let snow = l.snow.as_ref()
+            .map(|s| [s.diffuse.as_str(), s.normal.as_str(), s.detail.as_str()])
+            .unwrap_or([""; 3]);
+        [if self.clay { "" } else { self.texture }, "", "#flat", aux, &l.env_mask_texture,
+         &l.glow_texture, slot7, &l.height_texture, &l.softrim_texture, &l.inner_texture,
+         snow[0], snow[1], snow[2]]
+    }
 }
 
 /// An effect shader (EFSH membrane) over a mesh of this frame.
@@ -645,84 +668,66 @@ impl Gpu {
         self.meshes.clear();
     }
 
-    fn texture(
-        &mut self,
-        path: &str,
-        load: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>,
-    ) -> &Texture {
-        if !self.textures.contains_key(path) {
-            let (levels, mask, fallback) = match (!path.is_empty() && path != "#flat")
-                .then(|| load(path))
-                .flatten()
-            {
-                Some(p) => {
-                    let top = (p.image.width, p.image.height, p.image.rgba);
-                    // Face and hair tints are applied to the top level, so
-                    // these derived keys also need regenerated lower levels.
-                    let levels = if path.contains('#') {
-                        mip_chain(top.0, top.1, top.2)
-                    } else {
-                        std::iter::once(top).chain(p.lower).collect()
-                    };
-                    (levels, p.mask, false)
-                }
-                None => {
-                    let rgba = if path == "#flat" {
-                        vec![128, 128, 255, 0]
-                    } else {
-                        vec![255; 4]
-                    };
-                    (vec![(1, 1, rgba)], Default::default(), true)
-                }
-            };
-            let (w, h) = (levels[0].0, levels[0].1);
-            let device = &self.rs.device;
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sds-diffuse"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: levels.len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: COLOR_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            for (level, (lw, lh, data)) in levels.iter().enumerate() {
-                self.rs.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: level as u32,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * lw),
-                        rows_per_image: None,
-                    },
-                    wgpu::Extent3d {
-                        width: *lw,
-                        height: *lh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.textures.insert(
-                path.to_string(),
-                Texture {
-                    view,
-                    fallback,
-                    mask,
-                },
-            );
+    fn needs_mesh(&self, m: &DrawMesh<'_>) -> bool {
+        self.meshes.get(&m.id).is_none_or(|c| c.vcap < m.vertices.len())
+    }
+
+    /// Queue the exact material inputs once. Preserve draw order regardless
+    /// of disk latency, without retaining a decoded copy of a whole cell.
+    fn stage_textures(&mut self, frame: &Frame<'_>) {
+        let mut missing = std::collections::HashSet::new();
+        for m in frame.meshes.iter().filter(|m| self.needs_mesh(m)) {
+            missing.extend(m.texture_paths());
         }
-        &self.textures[path]
+        for shell in &frame.shells {
+            missing.extend([shell.fill_texture, shell.palette, ""]);
+        }
+        for fx in &frame.fx {
+            if !fx.indices.is_empty() {
+                missing.extend([fx.texture.as_str(), fx.palette.as_str()]);
+            }
+        }
+        missing.retain(|key| !self.textures.contains_key(*key));
+        if missing.is_empty() {
+            return;
+        }
+        let mut jobs: Vec<_> = missing.into_iter().collect();
+        // Begin expensive face masks and body overlays early.
+        jobs.sort_unstable_by_key(|s| !s.contains('#'));
+        let support = Support::new(&self.rs.device);
+        let vfs = frame.vfs;
+        let dump = std::env::var_os("SDS_TEX_DUMP").is_some();
+        let debug = std::env::var_os("SDS_TEX_DEBUG").is_some();
+        aether_core::load_trace::mark("texture_begin");
+        stream(&jobs, |&key| {
+            if key.is_empty() || key == "#flat" {
+                return None;
+            }
+            let vfs = vfs?;
+            if key.contains('#') || dump {
+                let p = crate::character::load_texture(vfs, key)?;
+                return Some(if key.contains('#') {
+                    Upload::levels(mip_chain(p.image.width, p.image.height, p.image.rgba), p.mask)
+                } else {
+                    Upload::rgba(p)
+                });
+            }
+            let bytes = vfs.read(key).or_else(|_| vfs.read(&format!("textures/{key}"))).ok()?;
+            support.prepare(&bytes, 2048).ok()
+        }, |&key, prepared| {
+            let fallback = prepared.is_none();
+            let upload = prepared.unwrap_or_else(|| {
+                if debug && !key.is_empty() && key != "#flat" {
+                    eprintln!("TEX missing {key}");
+                }
+                let rgba = if key == "#flat" { vec![128,128,255,0] } else { vec![255;4] };
+                Upload::levels(vec![(1,1,rgba)], Default::default())
+            });
+            let tex = upload.upload(&self.rs.device, &self.rs.queue, key);
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.textures.insert(key.to_owned(), Texture { view, fallback, mask: upload.mask });
+        });
+        aether_core::load_trace::mark("texture_end");
     }
 
     fn ensure_target(&mut self, size: (u32, u32), supersample: bool) {
@@ -839,7 +844,6 @@ impl Gpu {
         &mut self,
         size: (u32, u32),
         frame: &Frame,
-        load_texture: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>,
     ) -> egui::TextureId {
         let size = (size.0.max(1), size.1.max(1));
         self.ensure_target(size, frame.studio.supersample);
@@ -859,48 +863,15 @@ impl Gpu {
             .queue
             .write_buffer(&self.lights, 0, &scene::lights_uniform(&lights));
 
+        self.stage_textures(frame);
+
         // Meshes: (re)upload vertices, cache indices and materials.
         for m in &frame.meshes {
             let device = self.rs.device.clone();
-            let needs_new = self
-                .meshes
-                .get(&m.id)
-                .is_none_or(|c| c.vcap < m.vertices.len());
-            if needs_new {
+            if self.needs_mesh(m) {
                 let l = &m.surface.lighting;
-                let slot7 = if !l.backlight_texture.is_empty() {
-                    &l.backlight_texture
-                } else {
-                    &l.specular_texture
-                };
-                let aux0 = if m.surface.effect {
-                    &m.surface.details.greyscale_texture
-                } else {
-                    &l.normal_texture
-                };
-                let snow = l
-                    .snow
-                    .as_ref()
-                    .map(|s| [s.diffuse.as_str(), s.normal.as_str(), s.detail.as_str()])
-                    .unwrap_or([""; 3]);
-                let base = if m.clay { "" } else { m.texture };
-                for path in [
-                    base,
-                    "",
-                    "#flat",
-                    aux0,
-                    &l.env_mask_texture,
-                    &l.glow_texture,
-                    slot7,
-                    &l.height_texture,
-                    &l.softrim_texture,
-                    &l.inner_texture,
-                    snow[0],
-                    snow[1],
-                    snow[2],
-                ] {
-                    self.texture(path, load_texture);
-                }
+                let [base, _, _, aux0, _, _, slot7, _, _, _, a, b, c] = m.texture_paths();
+                let snow = [a, b, c];
                 let normal_ok = !aux0.is_empty() && !self.textures[aux0].fallback;
                 let probe = self.textures[&l.env_mask_texture].mask;
                 if std::env::var_os("SDS_SHAPES").is_some() {
@@ -939,7 +910,7 @@ impl Gpu {
                 });
                 let tex = |name: &str| &self.textures[name].view;
                 let normal = if normal_ok || m.surface.effect {
-                    aux0.as_str()
+                    aux0
                 } else {
                     "#flat"
                 };
@@ -1038,9 +1009,9 @@ impl Gpu {
                 continue;
             }
             let has_fill =
-                !s.fill_texture.is_empty() && !self.texture(s.fill_texture, load_texture).fallback;
+                !s.fill_texture.is_empty() && !self.textures[s.fill_texture].fallback;
             let has_palette =
-                !s.palette.is_empty() && !self.texture(s.palette, load_texture).fallback;
+                !s.palette.is_empty() && !self.textures[s.palette].fallback;
             let u: [f32; 20] = [
                 s.fill[0],
                 s.fill[1],
@@ -1063,10 +1034,6 @@ impl Gpu {
                 0.0,
                 0.0,
             ];
-            if !has_fill {
-                // The white 1×1 stands in for a missing fill texture.
-                self.texture("", load_texture);
-            }
             let device = self.rs.device.clone();
             let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sds-shell"),
@@ -1186,8 +1153,6 @@ impl Gpu {
             for (key, ..) in &fx_ranges {
                 if !self.fx_binds.contains_key(key) {
                     let (tex, pal) = key.split_once('|').unwrap_or((key.as_str(), ""));
-                    self.texture(tex, load_texture);
-                    self.texture(pal, load_texture);
                     let view = &self.textures[tex].view;
                     let pview = &self.textures[pal].view;
                     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1381,11 +1346,10 @@ impl Gpu {
         &mut self,
         size: (u32, u32),
         frame: &Frame,
-        load_texture: &mut dyn FnMut(&str) -> Option<aether_core::preview::Pixels>,
     ) -> Vec<u8> {
         let size = (size.0.max(1), size.1.max(1));
         std::mem::swap(&mut self.target, &mut self.capture_target);
-        self.render(size, frame, load_texture);
+        self.render(size, frame);
         std::mem::swap(&mut self.target, &mut self.capture_target);
         let target = self.capture_target.as_ref().unwrap();
         let device = &self.rs.device;

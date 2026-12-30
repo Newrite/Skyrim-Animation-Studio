@@ -281,14 +281,17 @@ pub fn apply(app: &mut StudioApp, p: &Project) {
         None => {}
     }
     app.room = None;
+    aether_core::load_trace::mark("clip");
     if let Some(path) = &p.stage {
         app.load_room(path);
+        aether_core::load_trace::mark("room");
     }
     app.scene.strain = p.strain;
     app.scene.use_stage_lighting = p.stage_lighting.unwrap_or(true);
     app.camera.fov = p.vertical_fov.unwrap_or(45.).clamp(15., 100.);
     if let Some(outfit) = &p.outfit {
         app.apply_outfit(outfit.clone());
+        aether_core::load_trace::mark("outfit");
     }
     if let (Some(doc), Some(list)) = (&mut app.doc, &p.annos) {
         let annos: Vec<Anno> = list

@@ -36,6 +36,7 @@ mod timeline;
 mod viewport3d;
 
 fn main() -> eframe::Result {
+    aether_core::load_trace::mark("main");
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--scene") {
         if let Err(message) = scene::run(&args[2..]) {
@@ -104,6 +105,7 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: aether_render::uploads::configuration(),
         viewport: egui::ViewportBuilder::default()
             .with_title("SDS Anim Studio")
             .with_inner_size(if args.iter().any(|a|a=="--wide"){[1720.0,795.0]}else{[1600.0,950.0]})
@@ -111,12 +113,14 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
+    // Overlap profile discovery with device and window initialization.
+    let mut app = app::StudioApp::new();
     eframe::run_native(
         "sds-anim-studio",
         native_options,
         Box::new(move |cc| {
+            aether_core::load_trace::mark("window");
             theme::apply(&cc.egui_ctx);
-            let mut app = app::StudioApp::new();
             app.gpu = cc.wgpu_render_state.clone().map(render::Gpu::new);
             if let Some(p) = open_on_start {
                 app.open_disk_file(p);

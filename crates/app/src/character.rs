@@ -689,11 +689,31 @@ fn tint_of(m: &aether_core::mesh::RenderMesh) -> Tint {
 /// falling back to a `#skin` tone when the map is missing); `#mul=r,g,b`
 /// multiplies (hair).
 pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels> {
+    use aether_core::face_tint::{apply_skin, tint_channel};
+    use aether_core::preview::{Mask, Pixels};
     let mut parts = key.split('#');
     let path = parts.next()?;
+    let ops: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
     let read = |p: &str| {
         let bytes = vfs.read(p).ok().or_else(|| vfs.read(&format!("textures/{p}")).ok())?;
-        aether_core::preview::Pixels::decode(&bytes, 2048).ok()
+        if ops.is_empty() {
+            return Pixels::decode(&bytes, 2048).ok();
+        }
+        // The renderer builds a new mip chain from the tinted top level.
+        // The original last texel still determines the material mask.
+        let image = aether_core::texture::decode_capped(&bytes, 2048).ok()?;
+        let mask = if image.width == 1 && image.height == 1 {
+            Mask::classify(image.rgba[..4].try_into().ok()?)
+        } else if p == path {
+            aether_core::dds::decode_capped(&bytes, 1)
+                .ok()
+                .filter(|last| last.width == 1 && last.height == 1)
+                .and_then(|last| last.rgba[..4].try_into().ok())
+                .map_or(Mask::Local, Mask::classify)
+        } else {
+            Mask::Local
+        };
+        Some(Pixels { image, lower: Vec::new(), mask })
     };
     let mut pixels = read(path)?;
     let (w, h) = (pixels.image.width, pixels.image.height);
@@ -702,8 +722,6 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
         let c: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
         (c.len() == 3).then(|| [c[0], c[1], c[2]])
     };
-    use aether_core::face_tint::tint_channel;
-    let ops: Vec<(&str, &str)> = parts.filter_map(|p| p.split_once('=')).collect();
     let rgba = &mut pixels.image.rgba;
     let face = ops.iter().find(|(k, _)| *k == "face").and_then(|(_, v)| read(v));
     for (k, v) in &ops {
@@ -711,6 +729,14 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
             "face" => {
                 let Some(map) = &face else { continue };
                 let (tw, th, tint) = (&map.image.width, &map.image.height, &map.image.rgba);
+                if (*tw, *th) == (w, h) {
+                    for (dst, src) in rgba.chunks_exact_mut(4).zip(tint.chunks_exact(4)) {
+                        for c in 0..3 {
+                            dst[c] = tint_channel(dst[c], src[c] as f32 / 255., c);
+                        }
+                    }
+                    continue;
+                }
                 for y in 0..h {
                     let ty = (y as u64 * *th as u64 / h as u64) as u32;
                     for x in 0..w {
@@ -723,13 +749,9 @@ pub fn load_texture(vfs: &Vfs, key: &str) -> Option<aether_core::preview::Pixels
                     }
                 }
             }
-            "skin" if !(face.is_some() && ops.iter().any(|(k, _)| *k == "face")) => {
+            "skin" if face.is_none() => {
                 let Some(t) = parse(v) else { continue };
-                for px in rgba.chunks_exact_mut(4) {
-                    for c in 0..3 {
-                        px[c] = tint_channel(px[c], t[c], c);
-                    }
-                }
+                apply_skin(rgba, t);
             }
             "mul" => {
                 let Some(t) = parse(v) else { continue };

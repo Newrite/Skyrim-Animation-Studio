@@ -142,7 +142,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "aether"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 dependencies = [
  "aether-core",
  "eframe",
@@ -154,12 +154,12 @@ dependencies = [
 [[package]]
 name = "aether-codecs"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 
 [[package]]
 name = "aether-core"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 dependencies = [
  "aether-codecs",
  "aether-nif",
@@ -168,7 +168,7 @@ dependencies = [
 [[package]]
 name = "aether-esp"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 dependencies = [
  "aether-codecs",
 ]
@@ -176,12 +176,12 @@ dependencies = [
 [[package]]
 name = "aether-nif"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 
 [[package]]
 name = "aether-world"
 version = "0.1.0"
-source = "git+https://github.com/Newrite/AetherRust.git?rev=f06705e6965fc0358630fde8bb7034ae35a821f2#f06705e6965fc0358630fde8bb7034ae35a821f2"
+source = "git+https://github.com/Newrite/AetherRust.git?rev=665b75283e6baa00e5e95a5f5e3e489fc83b8104#665b75283e6baa00e5e95a5f5e3e489fc83b8104"
 dependencies = [
  "aether-core",
  "aether-esp",

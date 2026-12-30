@@ -197,14 +197,20 @@ impl Vfs {
         }
         progress.roots_total.store(roots.len(), Ordering::Relaxed);
 
-        // Loose files: later roots win.
-        let mut files: HashMap<String, Loc> = HashMap::new();
-        for (i, root) in roots.iter().enumerate() {
-            walk(&root.path, &root.path, &mut |rel| {
-                files.insert(rel, Loc::Loose(i as u32));
-                progress.files.fetch_add(1, Ordering::Relaxed);
-            });
+        // Read independent directories concurrently. Apply results in mod
+        // order so a slow root cannot change which copy wins.
+        let loose = ordered_map(&roots, |root| {
+            let mut paths = Vec::new();
+            walk(&root.path, &root.path, &mut |rel| paths.push(rel));
+            progress.files.fetch_add(paths.len(), Ordering::Relaxed);
             progress.roots_done.fetch_add(1, Ordering::Relaxed);
+            paths
+        });
+        let mut files = HashMap::with_capacity(loose.iter().map(Vec::len).sum());
+        for (i, paths) in loose.into_iter().enumerate() {
+            for path in paths {
+                files.insert(path, Loc::Loose(i as u32));
+            }
         }
 
         let mut warnings = Vec::new();
@@ -226,29 +232,34 @@ impl Vfs {
             archive_names.push(format!("{stem}.bsa"));
             archive_names.push(format!("{stem} - Textures.bsa"));
         }
-        let mut archives: Vec<Archive> = Vec::new();
+        let mut archive_paths = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for name in archive_names {
             let key = normalize(&name);
-            if !seen.insert(key.clone()) {
+            let Some(Loc::Loose(r)) = files.get(&key).copied() else {
+                continue;
+            };
+            if !seen.insert(key) {
                 continue;
             }
-            let Some(Loc::Loose(r)) = files.get(&key).copied() else { continue };
             let path = roots[r as usize].path.join(&name);
-            match BsaArchive::open(&path) {
+            archive_paths.push((name, path));
+        }
+        let paths: Vec<_> = archive_paths.iter().map(|(_, p)| p.clone()).collect();
+        let opened = BsaArchive::open_many(&paths);
+        let mut archives: Vec<Archive> = Vec::new();
+        for ((name, path), result) in archive_paths.into_iter().zip(opened) {
+            match result {
                 Ok(bsa) => archives.push(Archive { name, bsa }),
                 Err(e) => warnings.push(format!("{}: {e}", path.display())),
             }
         }
-        // Archives fill only paths no loose file has; a later archive beats an earlier one.
-        let mut from_archive: HashMap<String, Loc> = HashMap::new();
-        for (i, a) in archives.iter().enumerate() {
-            for n in a.bsa.names() {
-                from_archive.insert(n.clone(), Loc::Archive(i as u32));
+        // Insert highest-priority archives first, filling gaps in the
+        // loose index directly. This avoids a second full archive map.
+        for (i, a) in archives.iter().enumerate().rev() {
+            for n in a.bsa.unsorted_names() {
+                files.entry(n.clone()).or_insert(Loc::Archive(i as u32));
             }
-        }
-        for (k, v) in from_archive {
-            files.entry(k).or_insert(v);
         }
 
         Ok(Vfs { roots, archives, plugins, profile_dir, files, warnings })
@@ -302,6 +313,40 @@ impl Vfs {
     pub fn has_sdscombat(&self) -> bool {
         self.exists("skse/plugins/sdscombat.dll")
     }
+}
+
+/// Bounded workers take the next item as they finish. Both mod directories
+/// and archive sizes vary widely. Return results in the caller's order.
+fn ordered_map<T: Sync, R: Send>(items: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(items.len());
+    if workers < 2 {
+        return items.iter().map(read).collect();
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut batch = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        batch.push((i, read(item)));
+                    }
+                    batch
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(items.len());
+        for handle in handles {
+            results.extend(handle.join().expect("VFS worker panicked"));
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, item)| item).collect()
+    })
 }
 
 fn walk(base: &Path, dir: &Path, sink: &mut dyn FnMut(String)) {

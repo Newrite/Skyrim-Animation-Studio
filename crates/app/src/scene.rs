@@ -1,7 +1,7 @@
 //! Independent, synchronized clips over a read-only snapshot of a game interior.
 use crate::{
     app::{build_npc, game_language, NpcChoice},
-    character::{load_texture, to_transform, Character},
+    character::{to_transform, Character},
     fx::{self, FxAsset, FxPlayer},
     paired::{skin_character, Skinned},
     render::{look_at, mat_mul, perspective, Frame, Gpu, LineVertex, MeshVertex},
@@ -656,7 +656,7 @@ impl Preview {
         })
     }
 
-    fn with_frame<T>(&mut self, render: impl FnOnce(&Frame, &Vfs) -> T) -> T {
+    fn with_frame<T>(&mut self, render: impl FnOnce(&Frame) -> T) -> T {
         let cam = self.spec.cameras[self.camera].effects();
         let time = self.frame / self.spec.fps;
         let mut fx = Vec::new();
@@ -716,14 +716,14 @@ impl Preview {
             clear_alpha: 1.0,
             ambient: if self.clay { 0.12 } else { 0.64 },
         };
-        render(&frame, &self.vfs)
+        render(&frame)
     }
 
     fn export(&mut self, frames: &str, out: &Path) -> Result<(), String> {
         let frames = frame_numbers(frames, self.last)?;
         let instance = eframe::wgpu::Instance::default();
         let state = pollster::block_on(eframe::egui_wgpu::RenderState::create(
-            &Default::default(),
+            &aether_render::uploads::configuration(),
             &instance,
             None,
             Default::default(),
@@ -735,7 +735,7 @@ impl Preview {
             self.frame = index as f32;
             let file = out.join(format!("{index:04}.png"));
             let pixels =
-                self.with_frame(|f, vfs| gpu.capture(SIZE, f, &mut |k| load_texture(vfs, k)));
+                self.with_frame(|f| gpu.capture(SIZE, f));
             let png = aether_core::png::encode_rgba(SIZE.0, SIZE.1, &pixels)
                 .ok_or("PNG encoding failed")?;
             std::fs::File::create_new(&file)
@@ -842,7 +842,7 @@ impl eframe::App for Viewer {
             }
         });
         let gpu = &mut self.gpu;
-        let tex = p.with_frame(|f, vfs| gpu.render(SIZE, f, &mut |k| load_texture(vfs, k)));
+        let tex = p.with_frame(|f| gpu.render(SIZE, f));
         let width = ui
             .available_width()
             .min(ui.available_height() * ASPECT)
@@ -889,6 +889,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return preview.export(frames, Path::new(out));
     }
     let options = eframe::NativeOptions {
+        wgpu_options: aether_render::uploads::configuration(),
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_inner_size([1320.0, 855.0]),
         ..Default::default()

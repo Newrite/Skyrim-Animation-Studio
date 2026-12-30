@@ -373,12 +373,25 @@ impl StudioApp {
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
             let r = Vfs::build(&source, &p).map_err(|e| e.to_string()).map(|vfs| {
-                let library = Library::build(&vfs);
-                let db = sds_records::Db::build(&vfs, &game_language(vfs.profile_dir.as_deref()));
-                let precision = crate::precision_view::load_settings(&vfs);
-                let sdscombat = crate::sds_path::load_settings(&vfs);
-                let pie = Arc::new(crate::pie::Aliases::load(&vfs));
-                let trails = load_trails(&vfs);
+                aether_core::load_trace::mark("vfs");
+                let (library, db, precision, sdscombat, pie, trails) = std::thread::scope(|scope| {
+                    let library = scope.spawn(|| {
+                        let library = Library::build(&vfs);
+                        aether_core::load_trace::mark("library");
+                        library
+                    });
+                    let db = scope.spawn(|| {
+                        let db = sds_records::Db::build(&vfs, &game_language(vfs.profile_dir.as_deref()));
+                        aether_core::load_trace::mark("records");
+                        db
+                    });
+                    let precision = crate::precision_view::load_settings(&vfs);
+                    let sdscombat = crate::sds_path::load_settings(&vfs);
+                    let pie = Arc::new(crate::pie::Aliases::load(&vfs));
+                    let trails = load_trails(&vfs);
+                    aether_core::load_trace::mark("settings");
+                    (library.join().unwrap(), db.join().unwrap(), precision, sdscombat, pie, trails)
+                });
                 Loaded { vfs: Arc::new(vfs), library, db: Arc::new(db), precision, sdscombat, pie, trails, seconds: t0.elapsed().as_secs_f32() }
             });
             let _ = tx.send(r);
@@ -405,9 +418,14 @@ impl StudioApp {
                 let mut warnings = v.warnings.clone();
                 warnings.extend(loaded.db.warnings.iter().cloned());
                 self.room = None;
+                // A reload may replace textures in place under the same VFS key.
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.reload_assets();
+                }
                 self.loaded = Some(loaded);
                 if let Some(p) = self.pending_project.take() {
                     crate::project::apply(self, &p);
+                    aether_core::load_trace::mark("project");
                     self.log(sds_i18n::t!("Проект восстановлен", "Project restored"));
                 }
                 self.loading = None;
@@ -591,6 +609,7 @@ impl StudioApp {
                 self.log(sds_i18n::tf!("Проект: {}", "Project: {}", path.display()));
                 if self.loaded.is_some() {
                     crate::project::apply(self, &p);
+                    aether_core::load_trace::mark("project");
                 } else {
                     if self.loading.is_none() {
                         self.start_loading();
@@ -1011,6 +1030,7 @@ impl StudioApp {
         }
         if shot.frames > 0 {
             shot.frames -= 1;
+            aether_core::load_trace::mark("settling");
             if shot.frames == 0 {
                 let save_to = shot.save_project.take();
                 if std::env::var_os("SDS_SHAPES").is_some(){

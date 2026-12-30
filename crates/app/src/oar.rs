@@ -119,7 +119,13 @@ fn finish(mods: BTreeMap<String, OarMod>) -> Vec<OarMod> {
     out
 }
 
-/// Every OAR mod in the load order. `anims` = the library's clip paths.
+/// Submod paths form a contiguous range in the library's sorted clip list.
+fn clips_under<'a>(anims: &'a [String], prefix: &'a str) -> impl Iterator<Item = &'a String> {
+    let first = anims.partition_point(|a| a.as_str() < prefix);
+    anims[first..].iter().take_while(move |a| a.starts_with(prefix))
+}
+
+/// Every OAR mod in the load order. `anims` must be sorted by path.
 pub fn scan_vfs(vfs: &Vfs, anims: &[String]) -> Vec<OarMod> {
     let mut configs = vfs.paths(|p| p.contains(OAR) && p.ends_with("/config.json"));
     configs.sort();
@@ -157,9 +163,7 @@ pub fn scan_vfs(vfs: &Vfs, anims: &[String]) -> Vec<OarMod> {
                 let user = vfs.read(&user_path).ok().and_then(|b| parse_json(&b));
                 let origin = vfs.origin(if user.is_some() { &user_path } else { cfg }).unwrap_or_default();
                 let prefix = format!("{folder}/");
-                let files = anims
-                    .iter()
-                    .filter(|a| a.starts_with(&prefix))
+                let files = clips_under(anims, &prefix)
                     .map(|a| (a[prefix.len()..].to_string(), Place::Vfs(a.clone())))
                     .collect();
                 m.subs.push(sub_from(folder, parts[1].to_string(), json, user, origin, files, project_of(cfg)));
@@ -379,6 +383,14 @@ pub fn export(sub: &OarSub, spec: &ExportSpec, out_root: &Path, vfs: Option<&Vfs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submod_range_stops_at_its_directory_boundary() {
+        let paths = ["10/a", "11/a", "11/inside/b", "110/c", "12/d"].map(str::to_owned);
+        assert!(clips_under(&paths, "09/").next().is_none());
+        assert_eq!(clips_under(&paths, "11/").cloned().collect::<Vec<_>>(), &paths[1..3]);
+        assert_eq!(clips_under(&paths, "12/").count(), 1);
+    }
 
     #[test]
     fn locate_paths() {

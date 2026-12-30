@@ -118,3 +118,22 @@ matching skeleton layout, identity binding and thirteen compatible rest
 offsets. The viewport reports the mapping. Unrecognized layouts fall back
 to the reference pose. A selected OAR variant exercises that clip directly
 and does not evaluate the runtime OAR conditions.
+
+## Loading diagnostics
+
+Use `SKYRIM_LOAD_TRACE` with a fresh absolute file path per run. Each row
+reports milliseconds from startup and the completed stage. The MO2 index
+starts before the window is ready. Library, record and settings work then
+overlap. Compare the latest of those three timestamps with `vfs`. On a saved
+project, look for `clip`, `room`, `outfit`, `project`, and the first pair of
+`texture_begin` and `texture_end`. Screenshot settling adds frames after
+the renderer has loaded its assets. Compare the log counts with the same
+profile before measuring speed.
+
+Studio rebuilds the virtual filesystem at profile load and discards GPU
+textures on profile reload, including replacements under the same key.
+Tinted textures, face masks and body overlays still use the CPU compositor.
+Ordinary textures use Aether's shared upload path. For a pixel comparison
+set `SKYRIM_CPU_DDS=1` and repeat the same capture. Unset the variable
+to enable native BC uploads again. Disable `SDS_TEX_DUMP` during benchmarks
+because it requires decoding the pixels and writing images.

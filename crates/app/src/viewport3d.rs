@@ -684,10 +684,7 @@ pub fn show(app: &mut StudioApp, ui: &mut egui::Ui) {
         clear_alpha: 1.0,
         ambient: 0.0,
     };
-    let vfs = app.loaded.as_ref().map(|l| l.vfs.clone());
-    // Effect textures are often written without the textures\ prefix (handled there).
-    let mut load = |path: &str| crate::character::load_texture(vfs.as_ref()?, path);
-    let tex = app.gpu.as_mut().unwrap().render(size_px, &frame, &mut load);
+    let tex = app.gpu.as_mut().unwrap().render(size_px, &frame);
     let painter = ui.painter_at(rect);
     painter.image(tex, rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 

@@ -115,80 +115,78 @@ pub struct Db {
     pub warnings: Vec<String>,
 }
 
-fn read_exact_at(f: &mut std::fs::File, pos: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    f.seek(SeekFrom::Start(pos))?;
-    let mut b = vec![0u8; len];
-    f.read_exact(&mut b)?;
-    Ok(b)
+/// Parsing and decompression are independent across files. The ordered
+/// merge below is the only place where a record can replace another.
+struct PluginScan {
+    index: u16,
+    plugin: Plugin,
+    records: Vec<Rec>,
+    warning: Option<String>,
 }
 
-impl Db {
-    pub fn build(vfs: &Vfs, language: &str) -> Db {
-        let mut db = Db::default();
-        let names: Vec<String> = vfs.plugins.clone();
-        for name in &names {
-            db.plugins.push(Plugin { name: name.clone(), masters: Vec::new(), master_idx: Vec::new(), localized: false });
-        }
-        let index_of: HashMap<String, u16> = names.iter().enumerate().map(|(i, n)| (n.to_ascii_lowercase(), i as u16)).collect();
-        for (pi, name) in names.iter().enumerate() {
-            let Some(path) = vfs.loose_path(name) else {
-                db.warnings.push(sds_i18n::tf!("{name}: плагин не найден как файл", "{name}: plugin not found as a file"));
-                continue;
-            };
-            if let Err(e) = db.scan(pi as u16, &path, &index_of) {
-                db.warnings.push(format!("{name}: {e}"));
-            }
-        }
-        // Deleted forms and forms whose winner changed type drop out.
-        let records = &db.records;
-        for (sig, keys) in db.by_sig.iter_mut() {
-            keys.sort();
-            keys.dedup();
-            keys.retain(|k| records.get(k).is_some_and(|r| &r.sig == sig));
-        }
-        db.load_strings(vfs, language);
-        db
+impl PluginScan {
+    fn read(index: u16, name: &str, path: Option<&std::path::Path>, index_of: &HashMap<String, u16>) -> Self {
+        let mut scan = Self {
+            index,
+            plugin: Plugin { name: name.to_owned(), masters: Vec::new(), master_idx: Vec::new(), localized: false },
+            records: Vec::new(),
+            warning: None,
+        };
+        scan.warning = match path {
+            None => Some(sds_i18n::tf!("{name}: плагин не найден как файл", "{name}: plugin not found as a file")),
+            Some(path) => scan.scan(path, index_of).err().map(|error| format!("{name}: {error}")),
+        };
+        scan
     }
 
-    fn scan(&mut self, pi: u16, path: &std::path::Path, index_of: &HashMap<String, u16>) -> std::io::Result<()> {
+    fn scan(&mut self, path: &std::path::Path, index_of: &HashMap<String, u16>) -> std::io::Result<()> {
         let mut f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
-        let head = read_exact_at(&mut f, 0, 24)?;
+        let mut head = [0; 24];
+        f.read_exact(&mut head)?;
         if &head[..4] != b"TES4" {
             return Err(std::io::Error::other("not a plugin"));
         }
         let tes4_size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
         let tes4_flags = u32::from_le_bytes(head[8..12].try_into().unwrap());
-        let tes4 = read_exact_at(&mut f, 24, tes4_size)?;
+        let mut body = vec![0; tes4_size];
+        f.read_exact(&mut body)?;
         let mut masters = Vec::new();
-        for (sig, d) in (Subs { d: &tes4, pos: 0, big: None }) {
+        for (sig, d) in (Subs { d: &body, pos: 0, big: None }) {
             if sig == b"MAST" {
                 masters.push(zstr(d));
             }
         }
-        let p = &mut self.plugins[pi as usize];
+        let p = &mut self.plugin;
         p.master_idx = masters.iter().map(|m| *index_of.get(&m.to_ascii_lowercase()).unwrap_or(&u16::MAX)).collect();
         p.masters = masters;
         p.localized = tes4_flags & 0x80 != 0;
 
         let mut pos = 24 + tes4_size as u64;
         while pos + 24 <= len {
-            let gh = read_exact_at(&mut f, pos, 24)?;
+            let mut gh = [0; 24];
+            f.read_exact(&mut gh)?;
             if &gh[..4] != b"GRUP" {
                 return Err(std::io::Error::other(format!("expected GRUP at {pos}")));
             }
             let gsize = u32::from_le_bytes(gh[4..8].try_into().unwrap()) as u64;
             let label: [u8; 4] = gh[8..12].try_into().unwrap();
-            if WANTED.iter().any(|w| **w == label) && gsize > 24 {
-                let body = read_exact_at(&mut f, pos + 24, (gsize - 24) as usize)?;
-                self.read_group(pi, &body);
-            }
             pos += gsize.max(24);
+            if gsize <= 24 {
+                continue;
+            }
+            if WANTED.iter().any(|w| **w == label) {
+                body.resize((gsize - 24) as usize, 0);
+                f.read_exact(&mut body)?;
+                self.read_group(&body);
+            } else if pos + 24 <= len {
+                f.seek(SeekFrom::Start(pos))?;
+            }
         }
         Ok(())
     }
 
-    fn read_group(&mut self, pi: u16, body: &[u8]) {
+    fn read_group(&mut self, body: &[u8]) {
         let mut o = 0;
         while o + 24 <= body.len() {
             let sig: [u8; 4] = body[o..o + 4].try_into().unwrap();
@@ -203,13 +201,9 @@ impl Db {
             let end = (o + 24 + size).min(body.len());
             let payload = &body[o + 24..end];
             o = end;
-            let key = self.resolve(pi, raw_form);
-            if flags & 0x20 != 0 {
-                // Deleted: the form is gone from here on.
-                self.records.remove(&key);
-                continue;
-            }
-            let data = if flags & 0x0004_0000 != 0 && payload.len() >= 4 {
+            let data = if flags & 0x20 != 0 {
+                Vec::new()
+            } else if flags & 0x0004_0000 != 0 && payload.len() >= 4 {
                 let n = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
                 match aether_codecs::inflate::zlib_decompress(&payload[4..], n) {
                     Ok(d) => d,
@@ -218,8 +212,69 @@ impl Db {
             } else {
                 payload.to_vec()
             };
-            self.by_sig.entry(sig).or_default().push(key);
-            self.records.insert(key, Rec { sig, flags, plugin: pi, raw_form, data });
+            self.records.push(Rec { sig, flags, plugin: self.index, raw_form, data });
+        }
+    }
+
+}
+
+impl Db {
+    pub fn build(vfs: &Vfs, language: &str) -> Db {
+        let mut db = Db::default();
+        let names = &vfs.plugins;
+        let index_of: HashMap<String, u16> = names.iter().enumerate().map(|(i, n)| (n.to_ascii_lowercase(), i as u16)).collect();
+        let paths: Vec<_> = names.iter().map(|name| vfs.loose_path(name)).collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(names.len());
+        std::thread::scope(|scope| {
+            // Each worker scans a strided subset. Rendezvous channels bound
+            // the number of decoded plugins waiting behind a large master.
+            let mut receivers = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let (send, receive) = std::sync::mpsc::sync_channel(0);
+                receivers.push(receive);
+                let paths = &paths;
+                let index_of = &index_of;
+                scope.spawn(move || {
+                    for i in (worker..names.len()).step_by(workers) {
+                        let scan = PluginScan::read(i as u16, &names[i], paths[i].as_deref(), index_of);
+                        if send.send(scan).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            for i in 0..names.len() {
+                let scan = receivers[i % workers].recv().expect("plugin scan worker stopped");
+                db.apply_scan(scan);
+            }
+        });
+        // Deleted forms and forms whose winner changed type drop out.
+        let records = &db.records;
+        for (sig, keys) in db.by_sig.iter_mut() {
+            keys.sort();
+            keys.dedup();
+            keys.retain(|k| records.get(k).is_some_and(|r| &r.sig == sig));
+        }
+        db.load_strings(vfs, language);
+        db
+    }
+
+    fn apply_scan(&mut self, scan: PluginScan) {
+        self.plugins.push(scan.plugin);
+        if let Some(warning) = scan.warning {
+            self.warnings.push(warning);
+        }
+        for record in scan.records {
+            let key = self.resolve(record.plugin, record.raw_form);
+            if record.flags & 0x20 != 0 {
+                self.records.remove(&key);
+            } else {
+                self.by_sig.entry(record.sig).or_default().push(key);
+                self.records.insert(key, record);
+            }
         }
     }
 
